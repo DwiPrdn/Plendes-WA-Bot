@@ -1,64 +1,69 @@
-# Plendes WA — Standalone All-in-One WhatsApp Bot
+# Plendes-WA-Bot
 
-Bot WhatsApp mandiri berbasis **Baileys Multi-Device (Node.js)** + **Python Fast Media / AI / Sticker Engine**, **100% terpisah** dari bot Telegram:
-- Folder, database (`data/db/`), cookies (`data/cookies/`), sesi login (`auth_info/`), `.env`, dan service systemd (`plendes-wa.service`) sepenuhnya terisolasi.
+[![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Baileys](https://img.shields.io/badge/WhatsApp-Baileys%20MD-25D366?logo=whatsapp&logoColor=white)](https://github.com/WhiskeySockets/Baileys)
+[![Python](https://img.shields.io/badge/Engine-Python%203.12%2B-blue?logo=python&logoColor=white)](https://www.python.org/)
+[![AI](https://img.shields.io/badge/AI-Gemini%20%26%20FLUX-4285F4?logo=google&logoColor=white)](https://aistudio.google.com/)
+[![OS](https://img.shields.io/badge/OS-Linux%20%7C%20systemd-success?logo=linux&logoColor=white)](https://github.com/)
+
+A standalone, all-in-one WhatsApp Multi-Device bot powered by **Node.js (Baileys)** paired with a high-performance **Python Media, AI, Sticker & Telemetry Worker** over authenticated localhost HTTP (`127.0.0.1:18765`). Completely self-contained with isolated JSON storage, session directory, cookies, and systemd service.
 
 ---
 
-## 1. Pairing Nomor WhatsApp (8-Digit Pairing Code)
+## Core Highlights
 
-Jalankan sekali saja di terminal server untuk menautkan nomor WA tumbal/kedua kamu:
+- **13-Platform Native Media Downloader**: Auto-detects links or `/dl <url> [720p|1080p|1440p|4k]` across TikTok, Instagram, YouTube/Shorts, Spotify (320k MP3 & Playlist ZIP), X/Twitter, Threads, Reddit, Pinterest, Bluesky, Facebook, CapCut, SoundCloud, and Pixiv — accelerated by a persistent `aria2c` daemon. Switch output delivery between video & document via `/vidset video|doc`.
+- **Music & Shazam Identification**: Search/download tracks with `/msc <query|url>` or reply to any audio/video/voice note with `/msc` for instant Shazam recognition.
+- **Gemini AI, Voice PTT & FLUX Image Generation**: Conversational `/aigm <prompt>` (vision-aware for images/stickers + threaded reply memory), `/aigv <prompt>` (Edge-TTS voice note PTT), `/draw <prompt>` (1024×1024 FLUX), `/setstyle`, `/statusai`, and `/resetai`.
+- **Crisp Native WhatsApp Stickers**: `/s` / `/snatch` (photo, video, GIF, or social link with optional `Pack|Author` and start timestamp) powered by a sharpness-first WebP binary-search optimizer (`compression_level=6`, lossless static fallback, animated WebP up to 500 KB), plus 2× supersampled Quotly bubbles (`/qu`) and `/toimg`.
+- **Utilities & Broadcast Cards**: Gofile cloud mirroring (`/mirror`), live F1 & MotoGP telemetry PNG cards (`/racing`, `/f1`, `/motogp`), automated prayer alerts (`/praytime <city|off>`), and system Bento telemetry PNG (`/stats`).
+- **Granular Group Firewall & Remote DM Control**:
+  - Groups are **locked by default** so the bot never spams unapproved chats until the owner grants modules (`/perm all` or `/perm downloader stickers ai`).
+  - Remote DM group manager (`/groups`, `/permlist`) to list all joined groups, toggle permissions, or leave groups right from owner DM.
+  - Owner-only rate-limited announcement broadcaster (`/ann` / `/bc`) supporting text/media, scope flags (`-g`, `-d`, `--allgroups`), and jittered pacing.
+  - Full moderation suite: `/bl`, `/unbl`, `/filter`, `/save`/`#note`, `/welcome`, `/kick`, `/ban`, `/hidetag`, `/tagall`.
 
+---
+
+## Quick Start
+
+### 1. Install Dependencies
 ```bash
-cd /path/to/plendes-wa
-./pair.sh 628xxxxxxxxxx 628yyyyyyyyyy
+cp .env.example .env && chmod 600 .env
+# Edit .env and fill in GEMINI_KEYS, GROQ_KEY, WORKER_SECRET, etc.
+npm install
+pip install -r requirements.txt   # aiohttp, yt-dlp, Pillow, psutil, edge-tts, shazamio, python-dotenv, uvloop
 ```
-- Argumen ke-1 (`628xxxxxxxxxx`): **nomor WhatsApp yang dijadikan BOT** (bisa pakai format `08...` juga, otomatis dikonversi ke `628...`).
-- Argumen ke-2 (`628yyyyyyyyyy`, opsional): **nomor WhatsApp UTAMA kamu sebagai OWNER** (bisa juga tambah beberapa owner di `.env` dipisah koma).
-- Terminal akan memunculkan kode 8 digit (`XXXX-XXXX`). Di HP nomor bot:
-  1. Buka **WhatsApp → Titik Tiga (⋮) → Perangkat Tertaut**
-  2. Ketuk **Tautkan Perangkat**
-  3. Ketuk **Tautkan dengan nomor telepon saja**
-  4. Masukkan kode 8 digit yang tampil di terminal.
 
-Jika ingin pakai QR Code sebagai alternatif:
+### 2. Pair Your WhatsApp Number (8-Digit Pairing Code)
+Run once in your terminal to link your WhatsApp bot number:
+```bash
+./pair.sh 628BOT_NUMBER 628OWNER_NUMBER
+```
+- **Arg 1**: WhatsApp number used for the **bot** (international format without `+`).
+- **Arg 2 (optional)**: Your personal **owner** WhatsApp number.
+- On the bot phone: **WhatsApp → Menu (⋮) → Linked Devices → Link a Device → Link with phone number instead** → enter the 8-digit code shown in your terminal.
+
+Alternatively, pair via QR Code:
 ```bash
 node src/index.js --qr --pair-only
 ```
 
----
-
-## 2. Jalankan 24/7 di Background (`systemd`)
-
-Setelah pairing selesai dan muncul pesan `✅ Selesai!`, aktifkan service background-nya:
-
+### 3. Run 24/7 with `systemd`
+Edit `YOUR_USER` and `/path/to/plendes-wa` in `plendes-wa.service`, then install:
 ```bash
+sudo cp plendes-wa.service /etc/systemd/system/
+sudo systemctl daemon-reload
 sudo systemctl enable --now plendes-wa.service
 sudo systemctl status plendes-wa.service
 ```
 
-Lihat log realtime:
+View live logs:
 ```bash
 journalctl -u plendes-wa.service -f
 ```
 
-Restart / Stop:
-```bash
-sudo systemctl restart plendes-wa.service
-sudo systemctl stop plendes-wa.service
-```
-
 ---
 
-## 3. Daftar Fitur Utama
-
-Prefix yang didukung: `/`, `!`, atau `.`
-
-- **Auto-Downloader (13 Platform)**: Kirim link langsung atau `/dl <link> [720p|1080p|1440p|4k]` (TikTok, Instagram, YouTube/Shorts, Spotify 320k MP3 & Playlist ZIP, X/Twitter, Threads, Reddit, Pinterest, Bluesky, Facebook, CapCut, SoundCloud, Pixiv). Atur format video dengan `/vidset video|doc`.
-- **Musik & Shazam**: `/msc <judul|link>` atau reply audio/video/VN lalu `/msc` untuk deteksi lagu via Shazam.
-- **AI Gemini & FLUX**: `/aigm <tanya>` (support foto & stiker + reply langsung balasan AI untuk lanjut chat), `/aigv <tanya>` (Voice Note PTT), `/draw <prompt>` (1024×1024), `/setstyle`, `/statusai`, `/resetai`.
-- **Stiker WhatsApp Native**: `/s` / `/snatch` (foto/video/GIF/link + optional `Pack|Author` + detik awal), `/qu [jumlah|teks]` (Quotly 2× HD bubble), `/toimg` (stiker → PNG).
-- **Utilities**: `/mirror` (Gofile), `/racing`, `/f1`, `/motogp` (broadcast PNG card), `/praytime <kota|off>` (Auto-Adzan), `/stats` (Bento Telemetry PNG), `/ping`, `/help`, `/info`.
-- **Grup & Moderasi**:
-  - Di dalam grup, bot **terkunci otomatis** (tidak akan spam di grup sembarangan) sampai Owner ketik `/perm all` atau `/perm downloader stickers ai`.
-  - `/perm`, `/permlist`, `/bl`, `/unbl`, `/bllist`, `/filter`, `/filters`, `/stop`, `/stopall`, `/save`, `/get`, `/notes`, `/clear` (`#note`), `/welcome`, `/setwelcome`, `/resetwelcome`, `/kick`, `/ban`, `/hidetag`, `/tagall`.
+## Supported Command Prefixes
+`/`, `!`, or `.` — run `/help` inside WhatsApp for the full interactive command reference.
