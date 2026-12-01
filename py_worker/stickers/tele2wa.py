@@ -235,7 +235,7 @@ def convert_static_to_wa_webp(
     out_path: str,
     exif_payload: Optional[bytes] = None,
 ) -> bool:
-    """Convert any static Telegram sticker/image to 512x512 RGBA transparent WA WebP <= 100 KB."""
+    """Convert any static Telegram sticker/image to crisp 512x512 RGBA transparent WA WebP <= 100 KB."""
     try:
         with Image.open(src_path) as im:
             im = im.convert("RGBA")
@@ -252,14 +252,40 @@ def convert_static_to_wa_webp(
             canvas = Image.new("RGBA", (WA_SIZE, WA_SIZE), (0, 0, 0, 0))
             canvas.paste(im, ((WA_SIZE - nw) // 2, (WA_SIZE - nh) // 2), im)
 
-            best_data = None
-            for q in (90, 82, 74, 64, 54, 44, 34, 24, 15, 8):
+            def _encode_static(q: int, lossless: bool = False) -> bytes:
                 buf = io.BytesIO()
-                canvas.save(buf, format="WEBP", quality=q, method=4, lossless=False)
-                raw = inject_whatsapp_exif(buf.getvalue(), exif_payload)
-                best_data = raw
-                if len(raw) <= WA_MAX_STATIC_BYTES:
-                    break
+                if lossless:
+                    canvas.save(buf, format="WEBP", lossless=True, quality=100, method=6)
+                else:
+                    canvas.save(buf, format="WEBP", quality=q, method=6, lossless=False)
+                return inject_whatsapp_exif(buf.getvalue(), exif_payload)
+
+            # 1. Try 100% lossless first (many cartoons/vector-like static stickers fit under 100 KB!)
+            raw_ll = _encode_static(100, lossless=True)
+            if len(raw_ll) <= WA_MAX_STATIC_BYTES:
+                best_data = raw_ll
+            else:
+                # 2. Try ultra-sharp Q96; if over budget, binary-search highest quality in [25..95]
+                raw_hi = _encode_static(96, lossless=False)
+                if len(raw_hi) <= WA_MAX_STATIC_BYTES:
+                    best_data = raw_hi
+                else:
+                    best_data = None
+                    lo, hi = 25, 95
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        cand = _encode_static(mid, lossless=False)
+                        if len(cand) <= WA_MAX_STATIC_BYTES:
+                            best_data = cand
+                            lo = mid + 1
+                        else:
+                            hi = mid - 1
+                    if best_data is None:
+                        for q in (18, 12, 8):
+                            cand = _encode_static(q, lossless=False)
+                            best_data = cand
+                            if len(cand) <= WA_MAX_STATIC_BYTES:
+                                break
 
             if not best_data:
                 return False
@@ -271,85 +297,174 @@ def convert_static_to_wa_webp(
         return False
 
 
+async def _probe_video_fps(src_path: str) -> float:
+    """Fast ffprobe FPS check so we never waste bytes upsampling low-FPS stickers."""
+    ffprobe = shutil.which("ffprobe") or "/usr/bin/ffprobe"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffprobe, "-v", "quiet",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=avg_frame_rate,r_frame_rate",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            src_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        for line in out.decode("utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if "/" in line:
+                num, den = line.split("/", 1)
+                if float(den) > 0:
+                    val = float(num) / float(den)
+                    if 1.0 <= val <= 120.0:
+                        return val
+            elif line:
+                val = float(line)
+                if 1.0 <= val <= 120.0:
+                    return val
+    except Exception:
+        pass
+    return 24.0
+
+
 async def convert_webm_to_wa_webp(
     src_path: str,
     out_path: str,
     exif_payload: Optional[bytes] = None,
 ) -> bool:
     """
-    Convert Telegram .webm video sticker (VP9+Alpha) to looping 512x512 transparent
-    animated WhatsApp WebP strictly <= 500 KB and <= 10s.
+    Convert Telegram .webm video sticker (VP9+Alpha) to razor-sharp looping 512x512
+    transparent animated WhatsApp WebP strictly <= 500 KB and <= 10s.
+    Uses sharpness-first adaptive FPS + quality search with compression_level=6
+    to maximize WhatsApp's full 500 KB budget (no premature drop to blocky low Q).
     """
     ffmpeg = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
     exif_pad = (len(exif_payload) + 32) if exif_payload else 0
     size_budget = WA_MAX_ANIM_BYTES - exif_pad
 
-    # Adaptive quality/fps ladder: smooth & sharp first, stepping down only if > 500 KB
-    ladder = [
-        (20, 72),
-        (16, 54),
-        (12, 38),
-        (10, 24),
-        (8, 14),
-    ]
+    src_fps = await _probe_video_fps(src_path)
+    force_vp9 = src_path.lower().endswith(".webm")
 
-    async def _try_encode(fps: int, quality: int, force_vp9: bool) -> bool:
+    async def _encode(fps: int, quality: int, inner_size: int = WA_SIZE) -> Optional[bytes]:
+        nonlocal force_vp9
         vf = (
             f"fps={fps},format=rgba,"
-            f"scale={WA_SIZE}:{WA_SIZE}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"scale={inner_size}:{inner_size}:force_original_aspect_ratio=decrease:flags=lanczos,"
             f"pad={WA_SIZE}:{WA_SIZE}:(ow-iw)/2:(oh-ih)/2:color=black@0.0"
         )
-        cmd = [ffmpeg, "-y", "-loglevel", "error"]
-        if force_vp9:
-            # CRITICAL: libvpx-vp9 decoder preserves VP9 alpha channel (builtin vp9 drops alpha!)
-            cmd.extend(["-c:v", "libvpx-vp9"])
-        cmd.extend([
-            "-i", src_path,
-            "-t", f"{WA_MAX_ANIM_SEC:.1f}",
-            "-vf", vf,
-            "-c:v", "libwebp_anim",
-            "-pix_fmt", "yuva420p",
-            "-loop", "0",
-            "-preset", "default",
-            "-compression_level", "3",
-            "-quality", str(quality),
-            "-an",
-            "-f", "webp",
-            out_path,
-        ])
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        await proc.communicate()
-        return proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 200
+        for use_vp9 in ([True, False] if force_vp9 else [False]):
+            cmd = [ffmpeg, "-y", "-loglevel", "error"]
+            if use_vp9:
+                # CRITICAL: libvpx-vp9 decoder preserves VP9 alpha channel (builtin vp9 drops alpha!)
+                cmd.extend(["-c:v", "libvpx-vp9"])
+            cmd.extend([
+                "-i", src_path,
+                "-t", f"{WA_MAX_ANIM_SEC:.1f}",
+                "-vf", vf,
+                "-c:v", "libwebp_anim",
+                "-pix_fmt", "yuva420p",
+                "-loop", "0",
+                "-preset", "picture",
+                "-compression_level", "6",
+                "-quality", str(quality),
+                "-an",
+                "-f", "webp",
+                out_path,
+            ])
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.communicate()
+            if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 200:
+                return open(out_path, "rb").read()
+            if use_vp9:
+                force_vp9 = False
+        return None
 
-    force_vp9 = src_path.lower().endswith(".webm")
-    ok_any = False
-    for fps, q in ladder:
-        ok = await _try_encode(fps, q, force_vp9=force_vp9)
-        if not ok and force_vp9:
-            force_vp9 = False
-            ok = await _try_encode(fps, q, force_vp9=False)
-        if ok:
-            ok_any = True
-            if os.path.getsize(out_path) <= size_budget:
+    best_fit: Optional[bytes] = None
+    smallest_over: Optional[bytes] = None
+
+    def _record(data: Optional[bytes]) -> int:
+        nonlocal best_fit, smallest_over
+        if not data:
+            return 0
+        sz = len(data)
+        if sz <= size_budget:
+            best_fit = data
+        elif smallest_over is None or sz < len(smallest_over):
+            smallest_over = data
+        return sz
+
+    async def _search_tier(fps: int, q_hi: int, q_lo: int, inner_size: int = WA_SIZE) -> bool:
+        """Try q_hi first; if over budget, check q_lo then refine midpoint to pack ~440-492 KB."""
+        nonlocal best_fit
+        d_hi = await _encode(fps, q_hi, inner_size)
+        sz_hi = _record(d_hi)
+        if not sz_hi:
+            return False
+        if sz_hi <= size_budget:
+            return True
+        if sz_hi > size_budget * 2.15 and q_lo >= 55:
+            return False
+        d_lo = await _encode(fps, q_lo, inner_size)
+        sz_lo = _record(d_lo)
+        if not sz_lo or sz_lo > size_budget:
+            return False
+        lo, hi = q_lo, q_hi - 1
+        for _ in range(2):
+            if hi - lo < 4:
                 break
+            mid = (lo + hi + 1) // 2
+            d_mid = await _encode(fps, mid, inner_size)
+            sz_mid = _record(d_mid)
+            if sz_mid and sz_mid <= size_budget:
+                lo = mid
+            else:
+                hi = mid - 1
+        return best_fit is not None
 
-    if not ok_any or not os.path.exists(out_path):
+    def _cap(target: int) -> int:
+        return max(6, min(target, int(round(src_fps))))
+
+    tiers = []
+    seen_fps = set()
+    for tfps, q_hi, q_lo in [
+        (24, 92, 74),
+        (16, 88, 64),
+        (12, 84, 56),
+        (10, 80, 48),
+        (8, 74, 42),
+    ]:
+        eff = _cap(tfps)
+        if eff not in seen_fps:
+            seen_fps.add(eff)
+            tiers.append((eff, q_hi, q_lo, WA_SIZE))
+
+    tiers.append((_cap(10), 78, 52, 384))
+    tiers.append((_cap(8), 64, 34, 320))
+
+    for fps, q_hi, q_lo, inner_sz in tiers:
+        if await _search_tier(fps, q_hi, q_lo, inner_sz):
+            break
+
+    final_bytes = best_fit or smallest_over
+    if not final_bytes:
         return False
 
     if exif_payload:
         try:
-            raw = open(out_path, "rb").read()
-            patched = inject_whatsapp_exif(raw, exif_payload)
+            patched = inject_whatsapp_exif(final_bytes, exif_payload)
             if len(patched) <= WA_MAX_ANIM_BYTES:
-                with open(out_path, "wb") as f:
-                    f.write(patched)
+                final_bytes = patched
         except Exception:
             pass
-    return True
+
+    with open(out_path, "wb") as f:
+        f.write(final_bytes)
+    return os.path.exists(out_path) and os.path.getsize(out_path) > 200
 
 
 def _convert_tgs_sync(
@@ -360,7 +475,7 @@ def _convert_tgs_sync(
     """
     Render Telegram .tgs (gzipped Lottie JSON) via native C++ librlottie at 512x512
     and pipe BGRA frames directly into ffmpeg libwebp_anim (unpremultiplied alpha!).
-    Strictly <= 500 KB, looping animated WebP.
+    Strictly <= 500 KB, razor-sharp looping animated WebP.
     """
     lib = _get_rlottie()
     if lib is None:
@@ -397,20 +512,10 @@ def _convert_tgs_sync(
 
         buf = (ctypes.c_uint8 * (WA_SIZE * WA_SIZE * 4))()
         stride = WA_SIZE * 4
+        max_idx = max(0, total_src_frames - 1)
 
-        ladder = [
-            (20, 75),
-            (15, 52),
-            (12, 35),
-            (10, 20),
-            (8, 12),
-        ]
-
-        ok_any = False
-        for target_fps, quality in ladder:
+        def _render_encode(target_fps: int, quality: int) -> Optional[bytes]:
             n_out = max(2, min(int(round(eff_duration * target_fps)), int(target_fps * WA_MAX_ANIM_SEC)))
-            max_idx = max(0, total_src_frames - 1)
-
             cmd = [
                 ffmpeg, "-y", "-loglevel", "error",
                 "-f", "rawvideo",
@@ -422,8 +527,8 @@ def _convert_tgs_sync(
                 "-c:v", "libwebp_anim",
                 "-pix_fmt", "yuva420p",
                 "-loop", "0",
-                "-preset", "default",
-                "-compression_level", "3",
+                "-preset", "drawing",
+                "-compression_level", "6",
                 "-quality", str(quality),
                 "-f", "webp",
                 out_path,
@@ -437,35 +542,84 @@ def _convert_tgs_sync(
             try:
                 assert proc.stdin is not None
                 for i in range(n_out):
-                    if n_out > 1:
-                        src_idx = int(round((i / (n_out - 1)) * max_idx))
-                    else:
-                        src_idx = 0
+                    src_idx = int(round((i / (n_out - 1)) * max_idx)) if n_out > 1 else 0
                     lib.lottie_animation_render(anim, src_idx, buf, WA_SIZE, WA_SIZE, stride)
                     proc.stdin.write(memoryview(buf))
                 proc.stdin.close()
             except BrokenPipeError:
                 pass
-            proc.wait(timeout=30)
-
+            proc.wait(timeout=45)
             if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 200:
-                ok_any = True
-                if os.path.getsize(out_path) <= size_budget:
-                    break
+                return open(out_path, "rb").read()
+            return None
 
-        if not ok_any or not os.path.exists(out_path):
+        best_fit: Optional[bytes] = None
+        smallest_over: Optional[bytes] = None
+
+        def _record(data: Optional[bytes]) -> int:
+            nonlocal best_fit, smallest_over
+            if not data:
+                return 0
+            sz = len(data)
+            if sz <= size_budget:
+                best_fit = data
+            elif smallest_over is None or sz < len(smallest_over):
+                smallest_over = data
+            return sz
+
+        def _cap(t: int) -> int:
+            return max(6, min(t, int(round(src_fps))))
+
+        seen = set()
+        for tfps, q_hi, q_lo in [
+            (24, 92, 74),
+            (16, 88, 62),
+            (12, 82, 52),
+            (10, 76, 44),
+            (8, 68, 32),
+        ]:
+            eff = _cap(tfps)
+            if eff in seen:
+                continue
+            seen.add(eff)
+            sz_hi = _record(_render_encode(eff, q_hi))
+            if not sz_hi:
+                continue
+            if sz_hi <= size_budget:
+                break
+            if sz_hi > size_budget * 2.15 and q_lo >= 50:
+                continue
+            sz_lo = _record(_render_encode(eff, q_lo))
+            if not sz_lo or sz_lo > size_budget:
+                continue
+            lo, hi = q_lo, q_hi - 1
+            for _ in range(2):
+                if hi - lo < 4:
+                    break
+                mid = (lo + hi + 1) // 2
+                sz_mid = _record(_render_encode(eff, mid))
+                if sz_mid and sz_mid <= size_budget:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            if best_fit is not None:
+                break
+
+        final_bytes = best_fit or smallest_over
+        if not final_bytes:
             return False
 
         if exif_payload:
             try:
-                raw = open(out_path, "rb").read()
-                patched = inject_whatsapp_exif(raw, exif_payload)
+                patched = inject_whatsapp_exif(final_bytes, exif_payload)
                 if len(patched) <= WA_MAX_ANIM_BYTES:
-                    with open(out_path, "wb") as f:
-                        f.write(patched)
+                    final_bytes = patched
             except Exception:
                 pass
-        return True
+
+        with open(out_path, "wb") as f:
+            f.write(final_bytes)
+        return os.path.exists(out_path) and os.path.getsize(out_path) > 200
     except Exception as e:
         logger.warning(f"[Tele2WA] TGS convert error ({src_path}): {e}")
         return False
