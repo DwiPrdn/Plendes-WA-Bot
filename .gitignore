@@ -1,0 +1,10 @@
+.env
+auth_info/
+data/
+logs/
+node_modules/
+**/__pycache__/
+*.py[cod]
+*.log
+*.swp
+.DS_Store

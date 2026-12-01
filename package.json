@@ -1,0 +1,17 @@
+{
+  "name": "plendes-wa-bot",
+  "version": "1.0.0",
+  "description": "Standalone All-in-One WhatsApp Bot (Baileys Multi-Device + Fast Python Media/AI/Sticker Engine)",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.16",
+    "dotenv": "^16.4.7",
+    "node-cache": "^5.1.2",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

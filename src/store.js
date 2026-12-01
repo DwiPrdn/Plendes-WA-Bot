@@ -1,0 +1,357 @@
+import fs from "fs";
+import path from "path";
+import { DB_DIR } from "./config.js";
+
+class JsonTable {
+  constructor(filename, defaultValue = {}) {
+    this.filePath = path.join(DB_DIR, filename);
+    this.defaultValue = defaultValue;
+    this.data = this._load();
+  }
+
+  _load() {
+    try {
+      if (fs.existsSync(this.filePath)) {
+        const raw = fs.readFileSync(this.filePath, "utf8");
+        if (raw.trim()) return JSON.parse(raw);
+      }
+    } catch (err) {
+      console.error(`[Store] Failed reading ${this.filePath}:`, err.message);
+    }
+    return structuredClone(this.defaultValue);
+  }
+
+  save() {
+    try {
+      const tmp = `${this.filePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), "utf8");
+      fs.renameSync(tmp, this.filePath);
+    } catch (err) {
+      console.error(`[Store] Failed saving ${this.filePath}:`, err.message);
+    }
+  }
+}
+
+export const ALL_PERM_MODULES = [
+  "downloader",
+  "music",
+  "ai",
+  "stickers",
+  "utilities",
+  "moderation",
+];
+
+// Persistent JSON tables (100% isolated inside ./data/db/)
+const groupPermsTbl = new JsonTable("group_perms.json", {});
+const blacklistTbl = new JsonTable("blacklist.json", { blocked: {}, notified: {} });
+const filtersTbl = new JsonTable("filters.json", {});
+const notesTbl = new JsonTable("notes.json", {});
+const welcomeTbl = new JsonTable("welcome.json", {});
+const stylesTbl = new JsonTable("styles.json", {});
+const historyTbl = new JsonTable("history.json", {});
+const prayersTbl = new JsonTable("prayers.json", {});
+const settingsTbl = new JsonTable("settings.json", {});
+const knownChatsTbl = new JsonTable("known_chats.json", {});
+const lidMapTbl = new JsonTable("lid_map.json", {});
+
+// --- LID <-> Phone Number Mapping (WhatsApp 2025/2026 Multi-Device) ---
+export function recordLidMapping(lidJid, pnJid) {
+  if (!lidJid || !pnJid) return;
+  const lidKey = String(lidJid).split(":")[0].split("@")[0].replace(/\D+/g, "");
+  const pnDigits = String(pnJid).split(":")[0].split("@")[0].replace(/\D+/g, "");
+  if (!lidKey || !pnDigits || lidKey === pnDigits) return;
+  if (String(pnJid).endsWith("@lid")) return;
+  if (lidMapTbl.data[lidKey] !== pnDigits) {
+    lidMapTbl.data[lidKey] = pnDigits;
+    lidMapTbl.save();
+  }
+}
+
+export function resolveLidToPn(jid) {
+  if (!jid) return "";
+  const s = String(jid);
+  if (s.endsWith("@s.whatsapp.net")) return s;
+  const key = s.split(":")[0].split("@")[0].replace(/\D+/g, "");
+  const pn = lidMapTbl.data[key];
+  return pn ? `${pn}@s.whatsapp.net` : "";
+}
+
+// --- Group Permissions ---
+// By default in groups: ALL modules disabled until Owner runs `/perm all` or `/perm <module>`,
+// AND bot notifies group ONLY ONCE (`notified: true`) until owner changes permissions!
+export function getGroupPerm(groupJid) {
+  return groupPermsTbl.data[groupJid] || { modules: [], notified: false };
+}
+
+export function isGroupModuleAllowed(groupJid, mod) {
+  const entry = groupPermsTbl.data[groupJid];
+  if (!entry || !Array.isArray(entry.modules)) return false;
+  return entry.modules.includes("all") || entry.modules.includes(mod);
+}
+
+export function setGroupPerm(groupJid, modulesList) {
+  const clean = [...new Set(modulesList.filter((m) => m === "all" || ALL_PERM_MODULES.includes(m)))];
+  groupPermsTbl.data[groupJid] = { modules: clean, notified: false };
+  groupPermsTbl.save();
+  return groupPermsTbl.data[groupJid];
+}
+
+export function markGroupNotified(groupJid) {
+  const cur = groupPermsTbl.data[groupJid] || { modules: [], notified: false };
+  cur.notified = true;
+  groupPermsTbl.data[groupJid] = cur;
+  groupPermsTbl.save();
+}
+
+export function listAllGroupPerms() {
+  return groupPermsTbl.data;
+}
+
+// --- Blacklist ---
+export function isBlacklisted(num) {
+  if (!num) return false;
+  return Boolean(blacklistTbl.data.blocked?.[num]);
+}
+
+export function addBlacklist(num, reason = "") {
+  blacklistTbl.data.blocked[num] = { reason, at: Date.now() };
+  delete blacklistTbl.data.notified[num];
+  blacklistTbl.save();
+}
+
+export function removeBlacklist(num) {
+  const existed = Boolean(blacklistTbl.data.blocked?.[num]);
+  delete blacklistTbl.data.blocked[num];
+  delete blacklistTbl.data.notified[num];
+  blacklistTbl.save();
+  return existed;
+}
+
+export function shouldNotifyBlacklisted(num) {
+  if (!num || !blacklistTbl.data.blocked?.[num]) return false;
+  if (blacklistTbl.data.notified?.[num]) return false;
+  blacklistTbl.data.notified[num] = Date.now();
+  blacklistTbl.save();
+  return true;
+}
+
+export function listBlacklist() {
+  return blacklistTbl.data.blocked || {};
+}
+
+// --- Filters ---
+export function getChatFilters(chatJid) {
+  return filtersTbl.data[chatJid] || {};
+}
+export function setChatFilter(chatJid, keyword, reply) {
+  if (!filtersTbl.data[chatJid]) filtersTbl.data[chatJid] = {};
+  filtersTbl.data[chatJid][keyword.toLowerCase()] = reply;
+  filtersTbl.save();
+}
+export function removeChatFilter(chatJid, keyword) {
+  const map = filtersTbl.data[chatJid];
+  if (!map || !(keyword.toLowerCase() in map)) return false;
+  delete map[keyword.toLowerCase()];
+  filtersTbl.save();
+  return true;
+}
+export function clearAllChatFilters(chatJid) {
+  delete filtersTbl.data[chatJid];
+  filtersTbl.save();
+}
+
+// --- Notes ---
+export function getChatNotes(chatJid) {
+  return notesTbl.data[chatJid] || {};
+}
+export function setChatNote(chatJid, name, content) {
+  if (!notesTbl.data[chatJid]) notesTbl.data[chatJid] = {};
+  notesTbl.data[chatJid][name.toLowerCase()] = content;
+  notesTbl.save();
+}
+export function removeChatNote(chatJid, name) {
+  const map = notesTbl.data[chatJid];
+  if (!map || !(name.toLowerCase() in map)) return false;
+  delete map[name.toLowerCase()];
+  notesTbl.save();
+  return true;
+}
+
+// --- Welcome ---
+export function getWelcomeConfig(groupJid) {
+  return (
+    welcomeTbl.data[groupJid] || {
+      enabled: false,
+      message: "👋 Selamat datang {user} di *{group}*! Semoga betah ya ✨",
+    }
+  );
+}
+export function setWelcomeConfig(groupJid, patch) {
+  welcomeTbl.data[groupJid] = { ...getWelcomeConfig(groupJid), ...patch };
+  welcomeTbl.save();
+  return welcomeTbl.data[groupJid];
+}
+export function resetWelcomeConfig(groupJid) {
+  delete welcomeTbl.data[groupJid];
+  welcomeTbl.save();
+}
+
+// --- AI Style & History ---
+export function getAiStyle(chatJid) {
+  return stylesTbl.data[chatJid] || "";
+}
+export function setAiStyle(chatJid, styleText) {
+  if (!styleText) delete stylesTbl.data[chatJid];
+  else stylesTbl.data[chatJid] = styleText;
+  stylesTbl.save();
+}
+
+export function getAiHistory(chatJid) {
+  return historyTbl.data[chatJid] || [];
+}
+export function appendAiHistory(chatJid, userText, modelText) {
+  const arr = historyTbl.data[chatJid] || [];
+  arr.push({ role: "user", text: String(userText || "").slice(0, 2000) });
+  arr.push({ role: "model", text: String(modelText || "").slice(0, 3000) });
+  historyTbl.data[chatJid] = arr.slice(-16);
+  historyTbl.save();
+}
+export function resetAiHistory(chatJid) {
+  delete historyTbl.data[chatJid];
+  historyTbl.save();
+}
+
+// --- Praytime & Auto-Adzan ---
+export function getAllPrayers() {
+  return prayersTbl.data;
+}
+export function getPrayerConfig(chatJid) {
+  return prayersTbl.data[chatJid] || null;
+}
+export function setPrayerConfig(chatJid, cfg) {
+  if (!cfg) delete prayersTbl.data[chatJid];
+  else prayersTbl.data[chatJid] = cfg;
+  prayersTbl.save();
+}
+export function savePrayers() {
+  prayersTbl.save();
+}
+
+// --- User/Chat Settings (/vidset) ---
+export function getChatSettings(chatJid) {
+  return settingsTbl.data[chatJid] || { vidset: "video" };
+}
+export function updateChatSettings(chatJid, patch) {
+  settingsTbl.data[chatJid] = { ...getChatSettings(chatJid), ...patch };
+  settingsTbl.save();
+  return settingsTbl.data[chatJid];
+}
+
+// --- Known Chats ---
+export function touchKnownChat(chatJid, title = "") {
+  if (!chatJid || chatJid === "status@broadcast") return;
+  const prev = knownChatsTbl.data[chatJid];
+  if (!prev || (title && prev.title !== title)) {
+    knownChatsTbl.data[chatJid] = {
+      title: title || prev?.title || chatJid,
+      lastSeen: Date.now(),
+    };
+    knownChatsTbl.save();
+  }
+}
+export function countKnownChats() {
+  return Object.keys(knownChatsTbl.data).length;
+}
+export function listKnownChats() {
+  return Object.keys(knownChatsTbl.data);
+}
+
+// =========================================================================
+// --- In-Memory Interactive Reply Sessions, AI Thread IDs & Chat Memory ---
+// =========================================================================
+
+const SESSION_TTL_MS = 30 * 60 * 1000;
+const sessionsByMsgId = new Map(); // botMessageId -> { type, chatJid, ownerNum, data, createdAt }
+const aiMsgIdMap = new Map(); // botMessageId -> { chatJid, createdAt }
+const chatMemoryMap = new Map(); // chatJid -> Array<{ id, senderJid, senderName, text, ts }>
+const cooldownMap = new Map(); // userKey -> lastTs
+
+export function setReplySession(botMsgId, sessionObj) {
+  if (!botMsgId) return;
+  sessionsByMsgId.set(botMsgId, { ...sessionObj, createdAt: Date.now() });
+}
+
+export function getReplySession(botMsgId) {
+  if (!botMsgId) return null;
+  const s = sessionsByMsgId.get(botMsgId);
+  if (!s) return null;
+  if (Date.now() - s.createdAt > SESSION_TTL_MS) {
+    sessionsByMsgId.delete(botMsgId);
+    return null;
+  }
+  return s;
+}
+
+export function deleteReplySession(botMsgId) {
+  if (botMsgId) sessionsByMsgId.delete(botMsgId);
+}
+
+export function registerAiBotMessage(botMsgId, chatJid) {
+  if (!botMsgId) return;
+  aiMsgIdMap.set(botMsgId, { chatJid, createdAt: Date.now() });
+  if (aiMsgIdMap.size > 1500) {
+    const oldestKey = aiMsgIdMap.keys().next().value;
+    if (oldestKey) aiMsgIdMap.delete(oldestKey);
+  }
+}
+
+export function isAiBotMessage(botMsgId) {
+  if (!botMsgId) return false;
+  const entry = aiMsgIdMap.get(botMsgId);
+  if (!entry) return false;
+  if (Date.now() - entry.createdAt > 12 * 3600 * 1000) {
+    aiMsgIdMap.delete(botMsgId);
+    return false;
+  }
+  return true;
+}
+
+export function recordChatMemory(chatJid, entry) {
+  if (!chatJid) return;
+  let arr = chatMemoryMap.get(chatJid);
+  if (!arr) {
+    arr = [];
+    chatMemoryMap.set(chatJid, arr);
+  }
+  arr.push(entry);
+  if (arr.length > 40) arr.splice(0, arr.length - 40);
+}
+
+export function getRecentChatMemory(chatJid, limit = 15) {
+  const arr = chatMemoryMap.get(chatJid) || [];
+  return arr.slice(-limit);
+}
+
+export function formatChatContext(chatJid, limit = 15) {
+  const items = getRecentChatMemory(chatJid, limit);
+  if (!items.length) return "";
+  return items
+    .map((m) => `[${m.senderName}]: ${String(m.text || "").slice(0, 220)}`)
+    .join("\n");
+}
+
+export function checkCooldown(key, ms = 1500) {
+  const now = Date.now();
+  const prev = cooldownMap.get(key) || 0;
+  if (now - prev < ms) return false;
+  cooldownMap.set(key, now);
+  return true;
+}
+
+// Periodic memory sweep
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of sessionsByMsgId.entries()) {
+    if (now - v.createdAt > SESSION_TTL_MS) sessionsByMsgId.delete(k);
+  }
+}, 5 * 60 * 1000).unref();

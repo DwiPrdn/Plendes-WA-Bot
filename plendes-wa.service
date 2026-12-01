@@ -1,0 +1,21 @@
+[Unit]
+Description=Plendes WhatsApp Bot (Standalone Baileys + Fast Python Engine)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Edit YOUR_USER and /path/to/plendes-wa before installing to /etc/systemd/system/
+User=YOUR_USER
+Group=YOUR_USER
+WorkingDirectory=/path/to/plendes-wa
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+ExecStart=/path/to/plendes-wa/start.sh
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
