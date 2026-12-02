@@ -12,7 +12,7 @@ import aiohttp
 from bs4 import BeautifulSoup
 from .aria2_dl import aria2_download, fast_http_download, _get_aiohttp_session
 from .youtube import _find_js_runtime, prepare_audio_cover, _probe_audio_duration, YouTubeScraper
-from .yt_engine import extract_youtube_info
+from .yt_engine import extract_youtube_info, download_googlevideo_stream
 
 logging.basicConfig(
     level=logging.INFO,
@@ -666,6 +666,9 @@ class SpotifyScraper:
                     "url": fmt["url"],
                     "ext": (fmt.get("ext") or "webm").lower(),
                     "headers": dict(fmt.get("http_headers") or {}),
+                    "available_at": fmt.get("available_at"),
+                    "chunk_size": int((fmt.get("downloader_options") or {}).get("http_chunk_size") or 10_485_760),
+                    "is_youtube": "googlevideo.com" in fmt["url"],
                     "duration": float(meta.get("duration") or 0),
                     "thumbnail": YouTubeScraper._pick_best_thumbnail_url(meta),
                 }
@@ -734,14 +737,26 @@ class SpotifyScraper:
                     os.remove(temp_audio)
                 except OSError:
                     pass
-            ok_aria = await aria2_download(
-                stream_info["url"],
-                temp_audio,
-                headers=stream_info.get("headers"),
-                connections=16,
-                timeout=120,
-            )
-            if ok_aria and os.path.exists(temp_audio) and os.path.getsize(temp_audio) > 10000:
+            if stream_info.get("is_youtube"):
+                ok_dl = await download_googlevideo_stream(
+                    stream_info["url"],
+                    temp_audio,
+                    headers=stream_info.get("headers"),
+                    available_at=stream_info.get("available_at"),
+                    chunk_size=stream_info.get("chunk_size", 10_485_760),
+                    timeout=120,
+                    http_session=http_session,
+                    fallback_to_aria2=True,
+                )
+            else:
+                ok_dl = await aria2_download(
+                    stream_info["url"],
+                    temp_audio,
+                    headers=stream_info.get("headers"),
+                    connections=16,
+                    timeout=120,
+                )
+            if ok_dl and os.path.exists(temp_audio) and os.path.getsize(temp_audio) > 10000:
                 download_success = True
 
         # --- Safety fallback: direct yt-dlp download if stream was HLS-only or aria2 failed ---

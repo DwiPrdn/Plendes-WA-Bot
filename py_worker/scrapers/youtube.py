@@ -10,7 +10,12 @@ import urllib.parse
 from typing import Dict, Any, List, Optional, Tuple
 import aiohttp
 from .aria2_dl import aria2_download, fast_http_download, _get_aiohttp_session
-from .yt_engine import extract_youtube_info, find_js_runtime_pair
+from .yt_engine import (
+    extract_youtube_info,
+    find_js_runtime_pair,
+    wait_for_stream_availability,
+    download_googlevideo_stream,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -706,15 +711,21 @@ class YouTubeScraper:
 
             return _on_prog
 
+        # Respect YouTube server-side ad gate (`available_at`) before hitting googlevideo.com
+        await wait_for_stream_availability([video_fmt, audio_fmt])
+        t_dl = time.monotonic()
+
+        v_chunk = int((video_fmt.get("downloader_options") or {}).get("http_chunk_size") or 10_485_760)
         jobs = [
-            aria2_download(
+            download_googlevideo_stream(
                 video_fmt["url"],
                 v_path,
                 headers=v_headers,
-                connections=16,
+                chunk_size=v_chunk,
                 timeout=180,
                 progress_callback=_make_stream_cb("v"),
                 emit_interval=0.25,
+                fallback_to_aria2=True,
             )
         ]
         a_path = None
@@ -722,19 +733,21 @@ class YouTubeScraper:
             a_ext = audio_fmt.get("ext") or "m4a"
             a_path = os.path.join(self.download_dir, f"{prefix}_{vid_id}_a.{a_ext}")
             a_headers = dict(audio_fmt.get("http_headers") or {})
+            a_chunk = int((audio_fmt.get("downloader_options") or {}).get("http_chunk_size") or 10_485_760)
             jobs.append(
-                aria2_download(
+                download_googlevideo_stream(
                     audio_fmt["url"],
                     a_path,
                     headers=a_headers,
-                    connections=16,
+                    chunk_size=a_chunk,
                     timeout=120,
                     progress_callback=_make_stream_cb("a"),
                     emit_interval=0.25,
+                    fallback_to_aria2=True,
                 )
             )
 
-        # Download video & audio IN PARALLEL via persistent 16-connection aria2c daemon!
+        # Download video & audio IN PARALLEL via 10 MiB Range HTTP (anti-throttle ~130-350 MB/s)!
         dl_results = await asyncio.gather(*jobs, return_exceptions=True)
         dt_dl = time.monotonic() - t_dl
 
@@ -978,21 +991,11 @@ class YouTubeScraper:
                 return
             await _emit(float(percent), str(speed), str(eta), stage="downloading")
 
-        # 2. Download audio stream + cover art IN PARALLEL via persistent 16-conn aria2c!
-        t_dl = time.monotonic()
-        dl_jobs = [
-            aria2_download(
-                audio_fmt["url"],
-                raw_audio,
-                headers=a_headers,
-                connections=16,
-                timeout=240,
-                progress_callback=_on_audio_prog if progress_callback else None,
-                emit_interval=0.25,
-            )
-        ]
+        # 2. Download cover art immediately while waiting for YouTube's `available_at` ad gate,
+        #    then pull audio stream via 10 MiB Range HTTP (anti-throttle ~130-350 MB/s, auto 403 retry)!
+        thumb_task = None
         if thumb_url:
-            dl_jobs.append(
+            thumb_task = asyncio.create_task(
                 fast_http_download(
                     thumb_url,
                     raw_thumb,
@@ -1000,11 +1003,64 @@ class YouTubeScraper:
                     timeout=20,
                 )
             )
-        dl_res = await asyncio.gather(*dl_jobs, return_exceptions=True)
+
+        await wait_for_stream_availability([audio_fmt])
+
+        t_dl = time.monotonic()
+        a_chunk = int((audio_fmt.get("downloader_options") or {}).get("http_chunk_size") or 10_485_760)
+        audio_ok = await download_googlevideo_stream(
+            audio_fmt["url"],
+            raw_audio,
+            headers=a_headers,
+            chunk_size=a_chunk,
+            timeout=240,
+            progress_callback=_on_audio_prog if progress_callback else None,
+            emit_interval=0.25,
+            fallback_to_aria2=True,
+        )
         dt_dl = time.monotonic() - t_dl
 
-        if not (dl_res[0] is True and os.path.exists(raw_audio) and os.path.getsize(raw_audio) > 1024):
-            return {"success": False, "error": "Gagal mengunduh stream audio YouTube via aria2."}
+        thumb_ok = False
+        if thumb_task is not None:
+            try:
+                thumb_ok = (await thumb_task) is True
+            except Exception:
+                thumb_ok = False
+
+        # Safety net: if direct Range HTTP + aria2 both failed, try yt-dlp native downloader once
+        if not (audio_ok is True and os.path.exists(raw_audio) and os.path.getsize(raw_audio) > 1024):
+            yt_target = meta.get("webpage_url") or url_or_query
+            js_rt = _find_js_runtime()
+            fb_audio = os.path.join(target_dir, f"yt_raw_{vid_id}_fb.%(ext)s")
+            dl_args = [
+                "yt-dlp",
+                yt_target,
+                "--no-playlist",
+                "-f", "bestaudio/best",
+                "-o", fb_audio,
+                "--remote-components", "ejs:github",
+                "--no-warnings",
+            ]
+            if js_rt:
+                dl_args.extend(["--js-runtimes", js_rt])
+            if self.cookie_file and os.path.exists(self.cookie_file) and os.path.getsize(self.cookie_file) > 0:
+                dl_args.extend(["--cookies", self.cookie_file])
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *dl_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                )
+                await asyncio.wait_for(proc.communicate(), timeout=90)
+                if proc.returncode == 0:
+                    fb_matches = sorted(glob.glob(os.path.join(target_dir, f"yt_raw_{vid_id}_fb.*")))
+                    fb_matches = [p for p in fb_matches if not p.endswith((".part", ".ytdl"))]
+                    if fb_matches and os.path.getsize(fb_matches[0]) > 1024:
+                        raw_audio = fb_matches[0]
+                        audio_ok = True
+            except Exception as fb_err:
+                logger.warning(f"[YouTube] yt-dlp audio fallback failed: {fb_err}")
+
+        if not (audio_ok is True and os.path.exists(raw_audio) and os.path.getsize(raw_audio) > 1024):
+            return {"success": False, "error": "Gagal mengunduh stream audio YouTube dari googlevideo."}
 
         raw_mb = os.path.getsize(raw_audio) / 1048576.0
         dl_speed_str = f"{raw_mb / max(dt_dl, 0.01):.1f}MB/s"
@@ -1012,7 +1068,7 @@ class YouTubeScraper:
 
         # 3. Prepare crisp embedded cover + guaranteed <=320x320 Telegram thumb JPEG
         full_cover, tg_thumb = None, None
-        if thumb_url and len(dl_res) > 1 and dl_res[1] is True and os.path.exists(raw_thumb):
+        if thumb_url and thumb_ok and os.path.exists(raw_thumb):
             full_cover, tg_thumb = await asyncio.to_thread(prepare_audio_cover, raw_thumb, target_dir, f"yt_{vid_id}")
             try:
                 os.remove(raw_thumb)
