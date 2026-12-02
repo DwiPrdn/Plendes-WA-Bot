@@ -50,12 +50,13 @@ node src/index.js --qr --pair-only
 ```
 
 ### 3. Run 24/7 with `systemd`
-Edit `YOUR_USER` and `/path/to/plendes-wa` in `plendes-wa.service`, then install:
+Use the multi-instance safe service installer (auto-detects existing `plendes-wa.service` name & `WORKER_PORT` conflicts on shared VPS):
 ```bash
-sudo cp plendes-wa.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now plendes-wa.service
-sudo systemctl status plendes-wa.service
+./setup-service.sh              # interactive (auto-suggests unique service name & free worker port)
+# Or without sudo (user-level systemd):
+./setup-service.sh --user
+# Or explicit custom name:
+./setup-service.sh --name plendes-wa-2 -y
 ```
 
 View live logs:
