@@ -993,7 +993,7 @@ async def handle_sticker_make(request: web.Request) -> web.Response:
                 await proc.communicate()
                 if proc.returncode == 0 and os.path.exists(trimmed) and os.path.getsize(trimmed) > 1000:
                     vid_src = trimmed
-            ok = await convert_webm_to_wa_webp(vid_src, out_webp, exif)
+            ok = await convert_webm_to_wa_webp(vid_src, out_webp, exif, max_duration=6.0)
         else:
             ok = await asyncio.to_thread(convert_static_to_wa_webp, src_path, out_webp, exif)
 
