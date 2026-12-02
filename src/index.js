@@ -187,7 +187,9 @@ async function connectWhatsApp() {
         console.error(
           "\n❌ Sesi WhatsApp telah logout (401). Hapus folder auth_info lalu pair ulang dengan: ./pair.sh 628xxxxxxxxxx\n"
         );
-        process.exit(1);
+        // Exit 0 so systemd (Restart=on-failure) stops cleanly instead of hammering WA servers every 5s
+        shuttingDown = true;
+        process.exit(0);
       }
 
       if (statusCode === DisconnectReason.restartRequired) {

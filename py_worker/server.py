@@ -1012,16 +1012,32 @@ async def handle_ai_draw(request: web.Request) -> web.Response:
             break
 
     if not raw_img:
-        try:
-            import random
-            p_url = f"https://image.pollinations.ai/prompt/{urllib.parse.quote(enhanced)}?width=1024&height=1024&nologo=true&seed={random.randint(1, 999999)}"
-            async with sess.get(p_url, headers=headers, timeout=aiohttp.ClientTimeout(total=35)) as resp:
-                if resp.status == 200 and (resp.headers.get("Content-Type") or "").lower().startswith("image/"):
-                    b = await resp.read()
-                    if len(b) > 5000:
-                        raw_img, engine_name = b, "Pollinations"
-        except Exception:
-            pass
+        import random
+        poll_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        }
+        encoded_p = urllib.parse.quote(enhanced[:400])
+        poll_variants = [
+            (f"https://image.pollinations.ai/prompt/{encoded_p}?model=flux&width=1024&height=1024&nologo=true&seed={random.randint(1, 999999)}", "Pollinations FLUX"),
+            (f"https://image.pollinations.ai/prompt/{encoded_p}?width=1024&height=1024&nologo=true&seed={random.randint(1, 999999)}", "Pollinations"),
+            (f"https://image.pollinations.ai/prompt/{encoded_p}?model=turbo&width=768&height=768&nologo=true&seed={random.randint(1, 999999)}", "Pollinations Turbo"),
+        ]
+        for p_url, p_label in poll_variants:
+            try:
+                async with sess.get(p_url, headers=poll_headers, timeout=aiohttp.ClientTimeout(total=35)) as resp:
+                    if resp.status == 200 and (resp.headers.get("Content-Type") or "").lower().startswith("image/"):
+                        b = await resp.read()
+                        if len(b) > 5000:
+                            try:
+                                with Image.open(io.BytesIO(b)) as _chk:
+                                    _chk.verify()
+                                raw_img, engine_name = b, p_label
+                                break
+                            except Exception:
+                                continue
+            except Exception:
+                continue
 
     if not raw_img:
         return web.json_response({"success": False, "error": "Server generator gambar sedang sibuk. Coba lagi sebentar ya!"})

@@ -1,5 +1,6 @@
 import time
 import json
+import asyncio
 import logging
 import aiohttp
 from datetime import datetime, timezone
@@ -455,25 +456,163 @@ class RacingService:
     # MOTOGP
     # -------------------------------------------------------------
     @staticmethod
-    async def _get_motogp_current_season() -> str:
-        cache_key = "motogp_curr_season"
+    async def _get_motogp_active_season() -> Tuple[str, int, str]:
+        """
+        Return (season_id, season_year, motogp_category_uuid) for the latest season
+        that actually has finished non-test events (falls back cleanly when MotoGP
+        flips `current: true` to an upcoming off-season year like 2027 with 0 races).
+        """
+        cache_key = "motogp_active_season_v2"
         cached = _get_cache(cache_key)
         if cached:
             return cached
 
+        default_cat = "e8c110ad-64aa-4e8e-8a86-f2f152f6a942"
         url = "https://api.motogp.pulselive.com/motogp/v1/results/seasons"
         headers = {"User-Agent": "Mozilla/5.0"}
-        async with aiohttp.ClientSession() as session:
+        timeout = aiohttp.ClientTimeout(total=12)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(url, headers=headers) as resp:
                 seasons = await resp.json()
-                current = [s for s in seasons if s.get("current")]
-                if current:
-                    season_id = current[0]["id"]
-                else:
-                    sorted_s = sorted(seasons, key=lambda x: x.get("year", 0), reverse=True)
-                    season_id = sorted_s[0]["id"]
-                _set_cache(cache_key, season_id, ttl=3600)
-                return season_id
+
+            ordered = sorted(
+                seasons,
+                key=lambda x: (1 if x.get("current") else 0, int(x.get("year") or 0)),
+                reverse=True,
+            )
+
+            chosen_id = ordered[0]["id"]
+            chosen_year = int(ordered[0].get("year") or 2026)
+            chosen_cat = default_cat
+
+            for s in ordered[:4]:
+                sid = s.get("id")
+                yr = int(s.get("year") or 2026)
+                if not sid:
+                    continue
+                try:
+                    ev_url = f"https://api.motogp.pulselive.com/motogp/v1/results/events?seasonUuid={sid}&isFinished=true"
+                    async with session.get(ev_url, headers=headers) as er:
+                        if er.status != 200:
+                            continue
+                        evs = await er.json()
+                    non_test = [e for e in (evs or []) if isinstance(e, dict) and not e.get("test")]
+                    if non_test:
+                        chosen_id, chosen_year = sid, yr
+                        # Resolve MotoGP class category UUID for this season
+                        try:
+                            async with session.get(
+                                f"https://api.motogp.pulselive.com/motogp/v1/results/categories?seasonUuid={sid}",
+                                headers=headers,
+                            ) as cr:
+                                if cr.status == 200:
+                                    cats = await cr.json()
+                                    mgp = next((c.get("id") for c in (cats or []) if "motogp" in (c.get("name") or "").lower()), None)
+                                    if mgp:
+                                        chosen_cat = mgp
+                        except Exception:
+                            pass
+                        break
+                except Exception:
+                    continue
+
+            res = (chosen_id, chosen_year, chosen_cat)
+            _set_cache(cache_key, res, ttl=3600)
+            return res
+
+    @staticmethod
+    async def _get_motogp_current_season() -> str:
+        sid, _, _ = await RacingService._get_motogp_active_season()
+        return sid
+
+    @staticmethod
+    async def _aggregate_motogp_standings_from_events(
+        session: aiohttp.ClientSession,
+        season_id: str,
+        cat_uuid: str,
+        headers: Dict[str, str],
+    ) -> List[Dict[str, Any]]:
+        """
+        Aggregate official rider points & GP wins across all finished non-test events
+        (RAC + SPR classifications). Used automatically when Pulselive WAF blocks
+        /motogp/v1/results/standings with HTTP 424.
+        """
+        ev_url = f"https://api.motogp.pulselive.com/motogp/v1/results/events?seasonUuid={season_id}&isFinished=true"
+        async with session.get(ev_url, headers=headers) as resp:
+            if resp.status != 200:
+                return []
+            events = await resp.json()
+
+        non_test = [e for e in (events or []) if isinstance(e, dict) and not e.get("test")]
+        if not non_test:
+            return []
+
+        sem = asyncio.Semaphore(10)
+
+        async def _fetch_event(ev: dict):
+            async with sem:
+                s_url = f"https://api.motogp.pulselive.com/motogp/v1/results/sessions?eventUuid={ev['id']}&categoryUuid={cat_uuid}"
+                try:
+                    async with session.get(s_url, headers=headers) as sr:
+                        if sr.status != 200:
+                            return []
+                        sess_list = await sr.json()
+                except Exception:
+                    return []
+                out = []
+                for ss in (sess_list or []):
+                    stype = ss.get("type")
+                    if stype in ("RAC", "SPR") and ss.get("id"):
+                        c_url = f"https://api.motogp.pulselive.com/motogp/v1/results/session/{ss['id']}/classification"
+                        try:
+                            async with session.get(c_url, headers=headers) as cr:
+                                if cr.status == 200:
+                                    cd = await cr.json()
+                                    out.append((stype, cd.get("classification", []) or []))
+                        except Exception:
+                            pass
+                return out
+
+        all_ev_res = await asyncio.gather(*[_fetch_event(e) for e in non_test])
+        totals: Dict[str, Dict[str, Any]] = {}
+        for ev_res in all_ev_res:
+            for stype, cls in ev_res:
+                for it in cls:
+                    r_info = it.get("rider") or {}
+                    t_info = it.get("team") or {}
+                    c_info = it.get("constructor") or {}
+                    rid = str(r_info.get("id") or r_info.get("full_name") or "").strip()
+                    if not rid:
+                        continue
+                    pts = float(it.get("points") or 0)
+                    rec = totals.setdefault(rid, {
+                        "rider": r_info,
+                        "team": t_info,
+                        "constructor": c_info,
+                        "points": 0.0,
+                        "race_wins": 0,
+                    })
+                    rec["points"] += pts
+                    if stype == "RAC" and it.get("position") == 1:
+                        rec["race_wins"] += 1
+                    if t_info.get("name"):
+                        rec["team"] = t_info
+                    if c_info.get("name"):
+                        rec["constructor"] = c_info
+
+        ranked = sorted(totals.values(), key=lambda x: (-x["points"], -x["race_wins"]))
+        out_cls = []
+        for idx, rec in enumerate(ranked, 1):
+            pts_val = int(rec["points"]) if float(rec["points"]).is_integer() else round(rec["points"], 1)
+            out_cls.append({
+                "position": idx,
+                "rider": rec["rider"],
+                "team": rec["team"],
+                "constructor": rec["constructor"],
+                "points": pts_val,
+                "race_wins": rec["race_wins"],
+            })
+        return out_cls
 
     @staticmethod
     async def _get_motogp_latest_event(season_id: str) -> Tuple[str, str]:
@@ -514,18 +653,28 @@ class RacingService:
             return cached
 
         try:
-            season_id = await RacingService._get_motogp_current_season()
-            cat_uuid = "e8c110ad-64aa-4e8e-8a86-f2f152f6a942"
+            season_id, season_year, cat_uuid = await RacingService._get_motogp_active_season()
             url = f"https://api.motogp.pulselive.com/motogp/v1/results/standings?seasonUuid={season_id}&categoryUuid={cat_uuid}"
             headers = {"User-Agent": "Mozilla/5.0"}
+            classification = []
 
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, headers=headers) as resp:
-                    if resp.status != 200:
-                        return None
-                    data = await resp.json()
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+                try:
+                    async with session.get(url, headers=headers) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            classification = data.get("classification", []) or []
+                except Exception:
+                    classification = []
 
-            classification = data.get("classification", [])
+                if not classification:
+                    classification = await RacingService._aggregate_motogp_standings_from_events(
+                        session, season_id, cat_uuid, headers
+                    )
+
+            if not classification:
+                return None
+
             items = []
             for idx, rider in enumerate(classification):
                 r_info = rider.get("rider", {}) or {}
@@ -580,8 +729,8 @@ class RacingService:
                 "series": "MOTOGP",
                 "session_type": "STANDINGS",
                 "category": "RIDER STANDINGS",
-                "season": "2026",
-                "title": "MOTOGP™ WORLD CHAMPIONSHIP 2026",
+                "season": str(season_year),
+                "title": f"MOTOGP™ WORLD CHAMPIONSHIP {season_year}",
                 "subtitle": "WORLD STANDINGS • OFFICIAL CLASSIFICATION",
                 "title_l1": "RIDERS'",
                 "title_l2": "CHAMPIONSHIP",
@@ -592,7 +741,7 @@ class RacingService:
                 "all_items": items,
                 "metric_header": "POINTS",
             }
-            _set_cache(cache_key, result)
+            _set_cache(cache_key, result, ttl=1800)
             return result
         except Exception as e:
             logger.error(f"[RacingService] Error in get_motogp_standings: {e}", exc_info=True)
@@ -615,48 +764,49 @@ class RacingService:
             return cached
 
         try:
-            season_id = await RacingService._get_motogp_current_season()
-            cat_uuid = "e8c110ad-64aa-4e8e-8a86-f2f152f6a942"
+            season_id, season_year, cat_uuid = await RacingService._get_motogp_active_season()
             headers = {"User-Agent": "Mozilla/5.0"}
 
             # Get events
             ev_url = f"https://api.motogp.pulselive.com/motogp/v1/results/events?seasonUuid={season_id}"
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
                 async with session.get(ev_url, headers=headers) as resp:
                     events = await resp.json()
 
-            finished_events = [e for e in events if e.get("status") == "FINISHED" and not e.get("test")]
-            if not finished_events:
-                finished_events = events
-            if not finished_events:
-                return None
-            last_event = finished_events[-1]
-            event_id = last_event["id"]
-            event_name = last_event.get("sponsored_name") or last_event.get("name", "Grand Prix")
-            event_country = last_event.get("country", {}).get("iso", "") if isinstance(last_event.get("country"), dict) else ""
-            if not event_country and isinstance(last_event.get("circuit"), dict):
-                event_country = last_event.get("circuit", {}).get("nation", "")
+                finished_events = [e for e in events if e.get("status") == "FINISHED" and not e.get("test")]
+                if not finished_events:
+                    finished_events = [e for e in events if not e.get("test")] or events
+                if not finished_events:
+                    return None
+                last_event = finished_events[-1]
+                event_id = last_event["id"]
+                event_name = last_event.get("sponsored_name") or last_event.get("name", "Grand Prix")
+                event_country = last_event.get("country", {}).get("iso", "") if isinstance(last_event.get("country"), dict) else ""
+                if not event_country and isinstance(last_event.get("circuit"), dict):
+                    event_country = last_event.get("circuit", {}).get("nation", "")
 
-            # Get sessions
-            s_url = f"https://api.motogp.pulselive.com/motogp/v1/results/sessions?eventUuid={event_id}&categoryUuid={cat_uuid}"
-            async with aiohttp.ClientSession() as session:
+                # Get sessions
+                s_url = f"https://api.motogp.pulselive.com/motogp/v1/results/sessions?eventUuid={event_id}&categoryUuid={cat_uuid}"
                 async with session.get(s_url, headers=headers) as resp:
                     sessions = await resp.json()
 
-            target_sessions = [s for s in sessions if s.get("type") == session_type]
-            if not target_sessions:
-                target_sessions = [s for s in sessions if s.get("type") == "RAC"]
+                target_sessions = [s for s in sessions if s.get("type") == session_type]
+                if not target_sessions and session_type == "FP":
+                    target_sessions = [s for s in sessions if s.get("type") == "PR"]
+                if not target_sessions:
+                    target_sessions = [s for s in sessions if s.get("type") == "RAC"]
 
-            if not target_sessions:
-                return None
-            chosen_session = target_sessions[-1]
+                if not target_sessions:
+                    return None
+                chosen_session = target_sessions[-1]
 
-            c_url = f"https://api.motogp.pulselive.com/motogp/v1/results/session/{chosen_session['id']}/classification"
-            async with aiohttp.ClientSession() as session:
+                c_url = f"https://api.motogp.pulselive.com/motogp/v1/results/session/{chosen_session['id']}/classification"
                 async with session.get(c_url, headers=headers) as resp:
                     clf = await resp.json()
 
             classification = clf.get("classification", [])
+            if not classification:
+                return None
             items = []
             for idx, item in enumerate(classification):
                 r_info = item.get("rider", {}) or {}
@@ -737,9 +887,9 @@ class RacingService:
                 "series": "MOTOGP",
                 "session_type": session_type,
                 "category": sub_title,
-                "season": "2026",
+                "season": str(season_year),
                 "race_name": event_name,
-                "title": f"MOTOGP™ {event_name.upper()} 2026",
+                "title": f"MOTOGP™ {event_name.upper()} {season_year}",
                 "subtitle": sub_title,
                 "title_l1": t1,
                 "title_l2": t2,
@@ -750,7 +900,7 @@ class RacingService:
                 "all_items": items,
                 "metric_header": "TIME / GAP",
             }
-            _set_cache(cache_key, result)
+            _set_cache(cache_key, result, ttl=1800)
             return result
         except Exception as e:
             logger.error(f"[RacingService] Error in get_motogp_session_results ({session_type}): {e}", exc_info=True)

@@ -191,6 +191,32 @@ export async function handleSpotifyCollectionReply(sock, msg, text, session, quo
   return true;
 }
 
+function formatHtmlForWhatsApp(raw) {
+  if (!raw) return "";
+  let s = String(raw);
+  s = s.replace(/<br\s*\/?>/gi, "\n");
+  s = s.replace(/<\/?(?:b|strong)\b[^>]*>/gi, "*");
+  s = s.replace(/<\/?(?:i|em)\b[^>]*>/gi, "_");
+  s = s.replace(/<\/?code\b[^>]*>/gi, "`");
+  s = s.replace(/<\/?(?:s|del|strike)\b[^>]*>/gi, "~");
+  s = s.replace(/<blockquote[^>]*>([\s\S]*?)<\/blockquote>/gi, (_, inner) =>
+    inner
+      .trim()
+      .split("\n")
+      .map((ln) => (ln.trim() ? `> ${ln.trim()}` : ""))
+      .join("\n")
+  );
+  s = s.replace(/<[^>]+>/g, "");
+  s = s
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&#x27;/g, "'")
+    .replace(/&nbsp;/g, " ");
+  return s.replace(/\n{3,}/g, "\n\n").trim();
+}
+
 export async function handleDownloadUrl(sock, msg, url, rawText, senderNum, { silentFail = false } = {}) {
   const jid = msg.key.remoteJid;
   const resolution = parseRequestedResolution(rawText);
@@ -232,14 +258,33 @@ export async function handleDownloadUrl(sock, msg, url, rawText, senderNum, { si
 
     const platLabel = PLATFORM_LABELS[res.platform] || res.platform || "Media";
     const metaLines = [`📥 *${platLabel}*`];
-    if (d.title) metaLines.push(`🎬 *${String(d.title).slice(0, 120)}*`);
-    if (d.username && d.username !== res.platform) metaLines.push(`👤 ${d.username}`);
-    if (d.artist && d.artist !== d.username) metaLines.push(`👤 ${d.artist}`);
+    const cleanTitle = d.title ? formatHtmlForWhatsApp(d.title).slice(0, 120) : "";
+    const cleanUser = d.username && d.username !== res.platform ? formatHtmlForWhatsApp(d.username) : "";
+    if (cleanTitle) metaLines.push(`🎬 *${cleanTitle}*`);
+    if (cleanUser) metaLines.push(`👤 ${cleanUser}`);
+    if (d.artist && d.artist !== d.username) metaLines.push(`👤 ${formatHtmlForWhatsApp(d.artist)}`);
     if (d.resolution) metaLines.push(`🎞️ ${d.resolution}`);
     if (d.duration) metaLines.push(`⏱️ ${formatDuration(d.duration)}`);
     if (d.caption && d.caption !== d.title) {
-      const shortCap = String(d.caption).trim().slice(0, 400);
-      metaLines.push("", shortCap + (d.caption.length > 400 ? "..." : ""));
+      let cleanCap = formatHtmlForWhatsApp(d.caption);
+      // Avoid repeating title/author header lines already emitted above (e.g. Pixiv scraper)
+      if (cleanTitle || cleanUser) {
+        const capLines = cleanCap.split("\n");
+        while (capLines.length) {
+          const head = capLines[0].trim();
+          const headPlain = head.replace(/^[*_~`✨👤🎬\s]+|[*_~`\s]+$/g, "");
+          if (!head || (cleanTitle && headPlain === cleanTitle) || (cleanUser && headPlain === cleanUser)) {
+            capLines.shift();
+          } else {
+            break;
+          }
+        }
+        cleanCap = capLines.join("\n").trim();
+      }
+      if (cleanCap) {
+        const shortCap = cleanCap.slice(0, 400);
+        metaLines.push("", shortCap + (cleanCap.length > 400 ? "..." : ""));
+      }
     }
     const caption = metaLines.join("\n");
 
