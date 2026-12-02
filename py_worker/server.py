@@ -42,7 +42,7 @@ import psutil
 from PIL import Image
 
 from scrapers.aria2_dl import aria2_warmup, aria2_shutdown, aria2_download_smart, fast_http_download, _daemon as _aria2_daemon
-from scrapers.yt_engine import warmup_yt_engine
+from scrapers.yt_engine import warmup_yt_engine, innertube_search_videos, find_js_runtime_pair
 from scrapers.tiktok import TikTokScraper
 from scrapers.ig import InstagramScraper
 from scrapers.youtube import YouTubeScraper, prepare_audio_cover
@@ -582,6 +582,78 @@ async def handle_music(request: web.Request) -> web.Response:
     except Exception as e:
         shutil.rmtree(job_dir, ignore_errors=True)
         return web.json_response({"success": False, "error": str(e)[:200]})
+
+
+async def handle_yt_search(request: web.Request) -> web.Response:
+    """Return top N (default 10) YouTube search results via fast Innertube API with yt-dlp fallback."""
+    body = await request.json()
+    query = (body.get("query") or "").strip()
+    limit = max(1, min(int(body.get("limit") or 10), 15))
+    if not query:
+        return web.json_response({"success": False, "error": "Query pencarian YouTube kosong."})
+
+    try:
+        results = await innertube_search_videos(query, limit=limit)
+        if not results:
+            # Fallback to yt-dlp --flat-playlist if Innertube returned nothing
+            rt = find_js_runtime_pair()
+            ck = _cookie_path("cookies.txt")
+            yt_args = [
+                "yt-dlp",
+                f"ytsearch{limit}:{query}",
+                "--flat-playlist",
+                "--dump-json",
+                "--ignore-errors",
+                "--remote-components", "ejs:github",
+            ]
+            if rt:
+                yt_args.extend(["--js-runtimes", f"{rt[0]}:{rt[1]}"])
+            if ck:
+                yt_args.extend(["--cookies", ck])
+            proc = await asyncio.create_subprocess_exec(
+                *yt_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=25)
+            for line in stdout.decode("utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    info = json.loads(line)
+                    vid = info.get("id")
+                    if not vid:
+                        continue
+                    dur = info.get("duration")
+                    if isinstance(dur, (int, float)) and dur > 0:
+                        dur_sec = int(dur)
+                        mins, secs = divmod(dur_sec, 60)
+                        hrs, mins = divmod(mins, 60)
+                        dur_str = f"{hrs}:{mins:02d}:{secs:02d}" if hrs else f"{mins}:{secs:02d}"
+                    else:
+                        dur_sec = 0
+                        dur_str = info.get("duration_string") or "??:??"
+                    results.append({
+                        "id": vid,
+                        "title": info.get("title") or "Untitled",
+                        "uploader": info.get("uploader") or info.get("channel") or "YouTube",
+                        "duration": dur_str,
+                        "duration_sec": dur_sec,
+                        "url": f"https://www.youtube.com/watch?v={vid}",
+                    })
+                    if len(results) >= limit:
+                        break
+                except Exception:
+                    continue
+
+        if not results:
+            return web.json_response({"success": False, "error": f"Lagu '{query}' tidak ditemukan di YouTube."})
+
+        return web.json_response({
+            "success": True,
+            "data": {"query": query, "results": results},
+        })
+    except Exception as e:
+        return web.json_response({"success": False, "error": f"Error pencarian YouTube: {str(e)[:150]}"})
 
 
 async def handle_shazam(request: web.Request) -> web.Response:
@@ -1290,6 +1362,7 @@ def build_app() -> web.Application:
     app.router.add_post("/download", handle_download)
     app.router.add_post("/spotify/collection_dl", handle_spotify_collection_dl)
     app.router.add_post("/music", handle_music)
+    app.router.add_post("/music/yt_search", handle_yt_search)
     app.router.add_post("/shazam", handle_shazam)
     app.router.add_post("/ai/chat", handle_ai_chat)
     app.router.add_post("/ai/voice", handle_ai_voice)

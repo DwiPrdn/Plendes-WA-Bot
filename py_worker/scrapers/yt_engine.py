@@ -556,17 +556,46 @@ def _extract_sync(
 # --- [ FAST DIRECT INNERTUBE SEARCH ] ---
 # =====================================================================
 
-async def innertube_search_video_id(
+def _extract_runs_text(obj: Any) -> str:
+    if isinstance(obj, str):
+        return obj.strip()
+    if isinstance(obj, dict):
+        if isinstance(obj.get("simpleText"), str):
+            return obj["simpleText"].strip()
+        runs = obj.get("runs")
+        if isinstance(runs, list):
+            return "".join(str(r.get("text") or "") for r in runs if isinstance(r, dict)).strip()
+    return ""
+
+
+def _parse_dur_seconds(dur_str: str) -> int:
+    s = (dur_str or "").strip()
+    if not s or ":" not in s:
+        return 0
+    parts = s.split(":")
+    try:
+        vals = [int(p) for p in parts]
+    except ValueError:
+        return 0
+    total = 0
+    for v in vals:
+        total = total * 60 + v
+    return total
+
+
+async def innertube_search_videos(
     query: str,
+    limit: int = 10,
     http_session: Optional[aiohttp.ClientSession] = None,
-) -> Optional[str]:
+) -> List[Dict[str, Any]]:
     """
-    Resolve top YouTube videoId for a query via direct Innertube search API (~0.4-0.6s)
-    instead of yt-dlp's slow ytsearch1: web-client-config + playlist flow (~1.8s).
+    Search YouTube via direct Innertube API (~0.4-0.6s) and return up to `limit` results
+    with id, title, uploader, duration, duration_sec, and url.
     """
     q = (query or "").strip()
     if not q:
-        return None
+        return []
+    limit = max(1, min(int(limit or 10), 20))
     url = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
     payload = {
         "context": {
@@ -574,34 +603,54 @@ async def innertube_search_video_id(
                 "clientName": "WEB",
                 "clientVersion": "2.20250501.00.00",
                 "hl": "en",
-                "gl": "US",
+                "gl": "SG",
             }
         },
         "query": q,
     }
+    results: List[Dict[str, Any]] = []
+    seen: set = set()
     try:
         sess = http_session if (http_session is not None and not http_session.closed) else _get_aiohttp_session()
         async with sess.post(
             url,
             json=payload,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-            timeout=aiohttp.ClientTimeout(total=8),
+            timeout=aiohttp.ClientTimeout(total=10),
         ) as resp:
             if resp.status != 200:
-                return None
+                return []
             raw = await resp.read()
         data = _orjson.loads(raw) if _orjson is not None else json.loads(raw.decode("utf-8", errors="ignore"))
 
-        # Iterative DFS for the very first videoRenderer (identical match to ytsearch1:)
         stack: List[Any] = [data]
-        while stack:
+        while stack and len(results) < limit:
             node = stack.pop()
             if isinstance(node, dict):
                 vr = node.get("videoRenderer")
                 if isinstance(vr, dict):
                     vid = vr.get("videoId")
-                    if isinstance(vid, str) and len(vid) == 11:
-                        return vid
+                    if isinstance(vid, str) and len(vid) == 11 and vid not in seen:
+                        seen.add(vid)
+                        title = _extract_runs_text(vr.get("title")) or "Untitled"
+                        uploader = (
+                            _extract_runs_text(vr.get("ownerText"))
+                            or _extract_runs_text(vr.get("longBylineText"))
+                            or _extract_runs_text(vr.get("shortBylineText"))
+                            or "YouTube"
+                        )
+                        dur_str = _extract_runs_text(vr.get("lengthText")) or "LIVE"
+                        dur_sec = _parse_dur_seconds(dur_str)
+                        results.append({
+                            "id": vid,
+                            "title": title,
+                            "uploader": uploader,
+                            "duration": dur_str,
+                            "duration_sec": dur_sec,
+                            "url": f"https://www.youtube.com/watch?v={vid}",
+                        })
+                        if len(results) >= limit:
+                            break
                 vals = list(node.values())
                 for v in reversed(vals):
                     if isinstance(v, (dict, list)):
@@ -611,8 +660,20 @@ async def innertube_search_video_id(
                     if isinstance(it, (dict, list)):
                         stack.append(it)
     except Exception as e:
-        logger.debug(f"[YTEngine] Innertube search fallback ({q[:30]}): {e}")
-    return None
+        logger.debug(f"[YTEngine] Innertube multi-search failed ({q[:30]}): {e}")
+    return results
+
+
+async def innertube_search_video_id(
+    query: str,
+    http_session: Optional[aiohttp.ClientSession] = None,
+) -> Optional[str]:
+    """
+    Resolve top YouTube videoId for a query via direct Innertube search API (~0.4-0.6s)
+    instead of yt-dlp's slow ytsearch1: web-client-config + playlist flow (~1.8s).
+    """
+    items = await innertube_search_videos(query, limit=1, http_session=http_session)
+    return items[0]["id"] if items else None
 
 
 # =====================================================================

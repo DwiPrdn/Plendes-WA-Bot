@@ -60,6 +60,8 @@ export const worker = {
     workerFetch("/spotify/collection_dl", { collection, indices }, 420000),
   music: (query, platform = "spotify", format = "mp3") =>
     workerFetch("/music", { query, platform, format }, 240000),
+  ytSearch: (query, limit = 10) =>
+    workerFetch("/music/yt_search", { query, limit }, 30000),
   shazam: (filePath) =>
     workerFetch("/shazam", { file_path: filePath }, 60000),
   aiChat: ({ history, style, chatContext, mediaPath, mimeType }) =>

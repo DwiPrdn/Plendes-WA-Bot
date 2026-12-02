@@ -28,7 +28,7 @@ import {
   handleVidsetCommand,
   handleSpotifyCollectionReply,
 } from "./downloader.js";
-import { handleMusicCommand, handleMusicChoiceReply } from "./music.js";
+import { handleMusicCommand, handleMusicChoiceReply, handleYouTubeSearchPickReply } from "./music.js";
 import {
   handleAiChat,
   handleAiVoice,
@@ -236,6 +236,10 @@ export async function handleIncomingMessage(sock, msg, botSentIds) {
           }
           if (session.type === "music_choice") {
             await handleMusicChoiceReply(sock, msg, text, session, quotedId, senderNum);
+            return;
+          }
+          if (session.type === "yt_search_pick") {
+            await handleYouTubeSearchPickReply(sock, msg, text, session, quotedId, senderNum);
             return;
           }
           if (session.type === "racing_menu") {

@@ -104,8 +104,8 @@ export async function handleMusicCommand(sock, msg, argsText, senderNum) {
         `💡 *Reply pesan ini* untuk langsung unduh:\n` +
         `*1.* 🟢 Spotify (320k MP3)\n` +
         `*2.* 🟠 SoundCloud\n` +
-        `*3.* 🔴 YouTube (MP3)\n` +
-        `*4.* 💿 YouTube (FLAC Lossless)\n` +
+        `*3.* 🔴 YouTube (Pilih 10 Lagu • MP3)\n` +
+        `*4.* 💿 YouTube (Pilih 10 Lagu • FLAC Lossless)\n` +
         `*0.* ❌ Batal`;
       const sent = await sock.sendMessage(jid, { text: menuText }, { quoted: msg });
       if (sent?.key?.id) {
@@ -145,8 +145,8 @@ export async function handleMusicCommand(sock, msg, argsText, senderNum) {
     `💡 *Reply pesan ini* dengan nomor pilihan:\n` +
     `*1.* 🟢 Spotify (320k MP3)\n` +
     `*2.* 🟠 SoundCloud\n` +
-    `*3.* 🔴 YouTube (MP3)\n` +
-    `*4.* 💿 YouTube (FLAC Lossless)\n` +
+    `*3.* 🔴 YouTube (Pilih 10 Lagu • MP3)\n` +
+    `*4.* 💿 YouTube (Pilih 10 Lagu • FLAC Lossless)\n` +
     `*0.* ❌ Batal`;
   const sent = await sock.sendMessage(jid, { text: menuText }, { quoted: msg });
   if (sent?.key?.id) {
@@ -155,6 +155,54 @@ export async function handleMusicCommand(sock, msg, argsText, senderNum) {
       chatJid: jid,
       ownerNum: senderNum,
       data: { query },
+    });
+  }
+}
+
+async function searchAndPresentYouTubeList(sock, msg, query, format, senderNum) {
+  const jid = msg.key.remoteJid;
+  await react(sock, msg, "🔎");
+  await sendPresence(sock, jid, "composing");
+
+  const res = await worker.ytSearch(query, 10);
+  if (!res.success || !(res.data?.results || []).length) {
+    await react(sock, msg, "❌");
+    await sock.sendMessage(
+      jid,
+      { text: `❌ *Pencarian YouTube Gagal*\n${res.error || `Lagu _${query}_ tidak ditemukan.`}` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const results = res.data.results.slice(0, 10);
+  const fmtLabel = format === "flac" ? "FLAC Lossless" : "MP3 (320kbps)";
+  const lines = [
+    `🔴 *Hasil Pencarian YouTube:* _${query}_`,
+    `🎧 Format: *${fmtLabel}*`,
+    "",
+  ];
+  results.forEach((item, i) => {
+    const title = String(item.title || "Untitled").replace(/\*/g, "").slice(0, 80);
+    const uploader = String(item.uploader || "YouTube").replace(/\*/g, "").slice(0, 45);
+    const dur = item.duration || "??:??";
+    lines.push(`*${i + 1}.* ${title}`);
+    lines.push(`   👤 ${uploader}  •  ⏱️ ${dur}`);
+  });
+  lines.push(
+    "",
+    `💡 *Reply pesan ini* dengan angka *1–${results.length}* untuk mengunduh`,
+    `_(Opsional: tambah \`mp3\` / \`flac\` mis. \`2 flac\`, atau \`0\` untuk batal)_`
+  );
+
+  await react(sock, msg, "🎵");
+  const sent = await sock.sendMessage(jid, { text: lines.join("\n") }, { quoted: msg });
+  if (sent?.key?.id) {
+    setReplySession(sent.key.id, {
+      type: "yt_search_pick",
+      chatJid: jid,
+      ownerNum: senderNum,
+      data: { query, format, results },
     });
   }
 }
@@ -193,6 +241,45 @@ export async function handleMusicChoiceReply(sock, msg, text, session, quotedId,
   }
 
   deleteReplySession(quotedId);
+  if (picked.platform === "youtube") {
+    await searchAndPresentYouTubeList(sock, msg, session.data.query, picked.format, senderNum);
+    return true;
+  }
+
   await executeMusicDownload(sock, msg, session.data.query, picked.platform, picked.format, senderNum);
+  return true;
+}
+
+export async function handleYouTubeSearchPickReply(sock, msg, text, session, quotedId, senderNum) {
+  const jid = msg.key.remoteJid;
+  const raw = text.trim().toLowerCase();
+
+  if (["0", "cancel", "batal", "stop"].includes(raw)) {
+    deleteReplySession(quotedId);
+    await sock.sendMessage(jid, { text: "❌ Pencarian YouTube dibatalkan." }, { quoted: msg });
+    return true;
+  }
+
+  const results = session.data?.results || [];
+  let chosenFormat = session.data?.format || "mp3";
+  if (/\bflac\b/i.test(raw)) chosenFormat = "flac";
+  else if (/\bmp3\b/i.test(raw)) chosenFormat = "mp3";
+
+  const numMatch = raw.match(/\b(\d{1,2})\b/);
+  const idx = numMatch ? parseInt(numMatch[1], 10) : NaN;
+  if (!Number.isInteger(idx) || idx < 1 || idx > results.length) {
+    await sock.sendMessage(
+      jid,
+      {
+        text: `⚠️ Balas dengan angka *1–${results.length}* (mis. \`1\` atau \`2 flac\`), atau \`0\` untuk batal.`,
+      },
+      { quoted: msg }
+    );
+    return true;
+  }
+
+  const picked = results[idx - 1];
+  const targetUrl = picked.url || `https://www.youtube.com/watch?v=${picked.id}`;
+  await executeMusicDownload(sock, msg, targetUrl, "youtube", chosenFormat, senderNum);
   return true;
 }
