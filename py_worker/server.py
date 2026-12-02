@@ -661,13 +661,36 @@ async def handle_shazam(request: web.Request) -> web.Response:
     file_path = body.get("file_path") or ""
     if not file_path or not os.path.exists(file_path):
         return web.json_response({"success": False, "error": "File audio/video tidak ditemukan."})
+
+    # Normalize any container/codec (MP4 HE-AAC, WA Opus/OGG VN, WebM, etc.) via FFmpeg
+    # because shazamio's symphonia decoder rejects complex AAC profiles & some containers.
+    norm_audio = f"{file_path}.shz_norm.mp3"
+    shazam = None
     try:
+        conv = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", file_path,
+            "-t", "30", "-vn", "-ar", "44100", "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k",
+            norm_audio,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, conv_err = await asyncio.wait_for(conv.communicate(), timeout=30)
+        if conv.returncode != 0 or not os.path.exists(norm_audio) or os.path.getsize(norm_audio) < 1024:
+            return web.json_response({
+                "success": False,
+                "error": "Media ini tidak memiliki trek audio yang valid atau gagal diekstrak.",
+            })
+
         from shazamio import Shazam
         shazam = Shazam()
-        out = await shazam.recognize(file_path)
-        track = out.get("track") or {}
+        out = await asyncio.wait_for(shazam.recognize(norm_audio), timeout=25.0)
+        track = (out or {}).get("track") or {}
         if not track.get("title"):
-            return web.json_response({"success": False, "error": "Lagu tidak terdeteksi oleh Shazam. Pastikan audio jernih."})
+            return web.json_response({
+                "success": False,
+                "error": "Lagu tidak terdeteksi oleh Shazam. Pastikan audio jernih tanpa banyak noise.",
+            })
         return web.json_response({
             "success": True,
             "data": {
@@ -677,8 +700,22 @@ async def handle_shazam(request: web.Request) -> web.Response:
                 "cover": (track.get("images") or {}).get("coverarthq") or (track.get("images") or {}).get("coverart") or "",
             },
         })
+    except asyncio.TimeoutError:
+        return web.json_response({"success": False, "error": "Shazam timeout, silakan coba lagi."})
     except Exception as e:
-        return web.json_response({"success": False, "error": f"Shazam error: {str(e)[:150]}"})
+        clean_err = str(e).replace(file_path, os.path.basename(file_path)).replace(norm_audio, "audio.mp3")
+        return web.json_response({"success": False, "error": f"Shazam error: {clean_err[:150]}"})
+    finally:
+        if shazam and hasattr(shazam, "close"):
+            try:
+                await shazam.close()
+            except Exception:
+                pass
+        try:
+            if os.path.exists(norm_audio):
+                os.remove(norm_audio)
+        except OSError:
+            pass
 
 
 # =====================================================================
