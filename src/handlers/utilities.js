@@ -461,9 +461,10 @@ export async function handleHelpCommand(sock, msg) {
     `• \`/praytime <kota|off>\` — Jadwal Sholat & Auto-Adzan\n` +
     `• \`/stats\` • \`/ping\` • \`/info\`\n\n` +
     `🛡️ *GRUP & MODERASI*\n` +
-    `• \`/filter\` \`/filters\` \`/stop\` \`/stopall\`\n` +
-    `• \`/save\` \`/get\` \`/notes\` \`/clear\` (panggil dengan \`#nama\`)\n` +
-    `• \`/welcome\` \`/setwelcome\` \`/resetwelcome\`\n` +
+    `• \`/filter\` \`/filters\` \`/stop\` \`/stopall\` (dukung stiker/foto/video/GIF/VN/dokumen, frasa \`"..."\`, multi \`(a, b)\`, \`exact:\`/\`prefix:\`/\`contains:\`)\n` +
+    `• \`/save\` \`/get\` \`/notes\` \`/clear\` \`/notereply\` (dukung media, panggil pakai \`#nama\`)\n` +
+    `• \`/welcome [on|off|noformat]\` \`/setwelcome\` \`/resetwelcome\` (dukung media & placeholder)\n` +
+    `• \`/moddelay [detik]\` — Atur jeda anti-spam filter & #note\n` +
     `• \`/kick\` \`/ban\` \`/hidetag\` \`/tagall\`\n` +
     `• Owner: \`/ann\` \`/groups\` \`/perm\` \`/permlist\` \`/bl\` \`/unbl\` \`/bllist\``;
 

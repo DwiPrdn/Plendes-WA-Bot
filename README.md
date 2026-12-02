@@ -21,7 +21,7 @@ A standalone, all-in-one WhatsApp Multi-Device bot powered by **Node.js (Baileys
   - Groups are **locked by default** so the bot never spams unapproved chats until the owner grants modules (`/perm all` or `/perm downloader stickers ai`).
   - Remote DM group manager (`/groups`, `/permlist`) to list all joined groups, toggle permissions, or leave groups right from owner DM.
   - Owner-only rate-limited announcement broadcaster (`/ann` / `/bc`) supporting text/media, scope flags (`-g`, `-d`, `--allgroups`), and jittered pacing.
-  - Full moderation suite: `/bl`, `/unbl`, `/filter`, `/save`/`#note`, `/welcome`, `/kick`, `/ban`, `/hidetag`, `/tagall`.
+  - Full Rose/Telegram-parity moderation suite with anti-spam pacing: `/filter` (stickers/photos/videos/GIFs/voice notes/docs, `"phrases"`, `(multi, triggers)`, Unicode word boundaries, `exact:`/`prefix:`/`contains:`), `/filters`, `/stop`, `/stopall`, `/save`/`/get`/`#note`/`/notes`/`/clear`/`/notereply` (full media), `/welcome [on|off|noformat]`/`/setwelcome`/`/resetwelcome` (media + batched join pacing), `/moddelay`, `/bl`, `/unbl`, `/kick`, `/ban`, `/hidetag`, `/tagall`.
 
 ---
 

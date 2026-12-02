@@ -64,6 +64,7 @@ import {
   handleFilterCommands,
   handleNoteCommands,
   handleWelcomeCommands,
+  handleModDelayCommand,
   handleKickBanCommand,
   handleTagCommands,
   handlePassiveTriggers,
@@ -114,9 +115,12 @@ const CMD_MODULE = {
   get: "moderation",
   notes: "moderation",
   clear: "moderation",
+  notereply: "moderation",
+  notesreply: "moderation",
   welcome: "moderation",
   setwelcome: "moderation",
   resetwelcome: "moderation",
+  moddelay: "moderation",
   kick: "moderation",
   ban: "moderation",
   hidetag: "moderation",
@@ -367,12 +371,17 @@ export async function handleIncomingMessage(sock, msg, botSentIds) {
         case "get":
         case "notes":
         case "clear":
-          return handleNoteCommands(sock, msg, cmd, argsText, senderJid, isGroup, isOwner);
+        case "notereply":
+        case "notesreply":
+          return handleNoteCommands(sock, msg, cmd, argsText, senderJid, senderName, isGroup, isOwner);
 
         case "welcome":
         case "setwelcome":
         case "resetwelcome":
-          return handleWelcomeCommands(sock, msg, cmd, argsText, senderJid, isGroup, isOwner);
+          return handleWelcomeCommands(sock, msg, cmd, argsText, senderJid, senderName, isGroup, isOwner);
+
+        case "moddelay":
+          return handleModDelayCommand(sock, msg, argsText, senderJid, isGroup, isOwner);
 
         case "kick":
         case "ban":
@@ -417,9 +426,9 @@ export async function handleIncomingMessage(sock, msg, botSentIds) {
       }
     }
 
-    // 6. Passive Triggers (#note & keyword filters)
+    // 6. Passive Triggers (#note & keyword filters — anti-spam paced)
     if (text && (!isGroup || isGroupModuleAllowed(jid, "moderation"))) {
-      await handlePassiveTriggers(sock, msg, text);
+      await handlePassiveTriggers(sock, msg, text, senderJid, senderName, isGroup);
     }
   } catch (err) {
     console.error("[Router] Unhandled message error:", err);

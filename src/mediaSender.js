@@ -164,7 +164,17 @@ export async function downloadTargetMedia(sock, msg, { allowSelf = true, allowQu
   const filePath = path.join(jobDir, safeName.endsWith(ext) ? safeName : `${safeName}${ext}`);
   fs.writeFileSync(filePath, buffer);
 
-  return { filePath, jobDir, kind: desc.kind, mime: desc.mime, isQuoted };
+  return {
+    filePath,
+    jobDir,
+    kind: desc.kind,
+    mime: desc.mime,
+    fileName: desc.fileName || path.basename(filePath),
+    ptt: Boolean(desc.node?.ptt),
+    gifPlayback: Boolean(desc.node?.gifPlayback),
+    isAnimated: Boolean(desc.node?.isAnimated),
+    isQuoted,
+  };
 }
 
 export async function fetchAvatarToFile(sock, jid, destDir, name = "avatar.jpg") {
@@ -197,7 +207,10 @@ export async function sendMediaFile(
     forceDoc = false,
     asSticker = false,
     ptt = false,
+    gifPlayback = false,
     fileName = "",
+    mimetype = "",
+    mentions = undefined,
   } = {}
 ) {
   if (!filePath || !fs.existsSync(filePath)) {
@@ -206,38 +219,47 @@ export async function sendMediaFile(
   const stat = fs.statSync(filePath);
   const ext = path.extname(filePath).toLowerCase();
   const baseName = fileName || path.basename(filePath);
-  const mime = EXT_TO_MIME[ext] || "application/octet-stream";
+  const mime = mimetype || EXT_TO_MIME[ext] || "application/octet-stream";
   const opts = quoted ? { quoted } : {};
+  const mentionObj = Array.isArray(mentions) && mentions.length ? { mentions } : {};
 
   if (asSticker || (ext === ".webp" && !forceDoc && stat.size <= 600 * 1024)) {
-    return sock.sendMessage(jid, { sticker: fs.readFileSync(filePath) }, opts);
+    const sent = await sock.sendMessage(jid, { sticker: fs.readFileSync(filePath) }, opts);
+    if (caption) {
+      await sock.sendMessage(jid, { text: caption, ...mentionObj }, { quoted: sent || quoted });
+    }
+    return sent;
   }
 
-  if (ptt || ext === ".ogg") {
-    return sock.sendMessage(
-      jid,
-      {
-        audio: { url: filePath },
-        mimetype: "audio/ogg; codecs=opus",
-        ptt: true,
-      },
-      opts
-    );
-  }
-
-  if (!forceDoc && (ext === ".mp3" || ext === ".m4a")) {
+  if (ptt || (ext === ".ogg" && !forceDoc)) {
     const sent = await sock.sendMessage(
       jid,
       {
         audio: { url: filePath },
-        mimetype: ext === ".mp3" ? "audio/mpeg" : "audio/mp4",
-        ptt: false,
+        mimetype: "audio/ogg; codecs=opus",
+        ptt: Boolean(ptt || ext === ".ogg"),
+      },
+      opts
+    );
+    if (caption) {
+      await sock.sendMessage(jid, { text: caption, ...mentionObj }, { quoted: sent || quoted });
+    }
+    return sent;
+  }
+
+  if (!forceDoc && (ext === ".mp3" || ext === ".m4a" || ext === ".opus" || mime.startsWith("audio/"))) {
+    const sent = await sock.sendMessage(
+      jid,
+      {
+        audio: { url: filePath },
+        mimetype: mime.startsWith("audio/") ? mime : (ext === ".mp3" ? "audio/mpeg" : "audio/mp4"),
+        ptt: Boolean(ptt),
         fileName: baseName,
       },
       opts
     );
     if (caption) {
-      await sock.sendMessage(jid, { text: caption }, { quoted: sent || quoted });
+      await sock.sendMessage(jid, { text: caption, ...mentionObj }, { quoted: sent || quoted });
     }
     return sent;
   }
@@ -248,6 +270,7 @@ export async function sendMediaFile(
       {
         image: { url: filePath },
         caption: caption || undefined,
+        ...mentionObj,
       },
       opts
     );
@@ -260,7 +283,9 @@ export async function sendMediaFile(
         {
           video: { url: filePath },
           mimetype: "video/mp4",
+          gifPlayback: Boolean(gifPlayback),
           caption: caption || undefined,
+          ...mentionObj,
         },
         opts
       );
@@ -272,6 +297,7 @@ export async function sendMediaFile(
         mimetype: mime,
         fileName: baseName,
         caption: caption || undefined,
+        ...mentionObj,
       },
       opts
     );
@@ -284,6 +310,7 @@ export async function sendMediaFile(
       mimetype: mime,
       fileName: baseName,
       caption: caption || undefined,
+      ...mentionObj,
     },
     opts
   );

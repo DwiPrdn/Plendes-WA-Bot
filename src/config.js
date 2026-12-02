@@ -12,9 +12,10 @@ dotenv.config({ path: path.join(ROOT_DIR, ".env") });
 export const DATA_DIR = path.join(ROOT_DIR, "data");
 export const DB_DIR = path.join(DATA_DIR, "db");
 export const DOWNLOADS_DIR = path.join(DATA_DIR, "downloads");
+export const SAVED_MEDIA_DIR = path.join(DATA_DIR, "saved_media");
 export const AUTH_DIR = path.join(ROOT_DIR, "auth_info");
 
-for (const dir of [DATA_DIR, DB_DIR, DOWNLOADS_DIR, AUTH_DIR]) {
+for (const dir of [DATA_DIR, DB_DIR, DOWNLOADS_DIR, SAVED_MEDIA_DIR, AUTH_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
@@ -51,6 +52,13 @@ export const WORKER_SECRET = (process.env.WORKER_SECRET || "").trim();
 
 export const WA_VIDEO_DOC_THRESHOLD_BYTES = 60 * 1024 * 1024; // >60MB -> send as document for reliable WA delivery
 export const MAX_COOLDOWN_MS = 1500;
+
+// Anti-spam pacing & cooldowns for WhatsApp passive moderation (filters, #notes, welcome)
+export const MOD_REPLY_DELAY_MIN_MS = Math.max(400, Number(process.env.MOD_REPLY_DELAY_MIN_MS || 1200));
+export const MOD_REPLY_DELAY_MAX_MS = Math.max(MOD_REPLY_DELAY_MIN_MS, Number(process.env.MOD_REPLY_DELAY_MAX_MS || 2600));
+export const MOD_TRIGGER_COOLDOWN_MS = Math.max(1000, Number(process.env.MOD_TRIGGER_COOLDOWN_MS || 8000));
+export const MOD_CHAT_COOLDOWN_MS = Math.max(1000, Number(process.env.MOD_CHAT_COOLDOWN_MS || 3500));
+export const MOD_RATE_LIMIT_PER_MIN = Math.max(2, Number(process.env.MOD_RATE_LIMIT_PER_MIN || 10));
 
 export function isOwnerJid(jid, msgKey = null, resolvedPn = "") {
   if (msgKey?.fromMe) return true;

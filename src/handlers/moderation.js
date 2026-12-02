@@ -1,5 +1,13 @@
+import fs from "fs";
+import path from "path";
 import { jidNormalizedUser } from "@whiskeysockets/baileys";
 import {
+  SAVED_MEDIA_DIR,
+  MOD_REPLY_DELAY_MIN_MS,
+  MOD_REPLY_DELAY_MAX_MS,
+  MOD_TRIGGER_COOLDOWN_MS,
+  MOD_CHAT_COOLDOWN_MS,
+  MOD_RATE_LIMIT_PER_MIN,
   cleanDigits,
   jidToNumber,
   extractContextInfo,
@@ -7,6 +15,8 @@ import {
 } from "../config.js";
 import {
   ALL_PERM_MODULES,
+  DEFAULT_WELCOME_TEXT,
+  isGroupModuleAllowed,
   getGroupPerm,
   setGroupPerm,
   listAllGroupPerms,
@@ -21,9 +31,13 @@ import {
   getChatNotes,
   setChatNote,
   removeChatNote,
+  getNoteReplySetting,
+  setNoteReplySetting,
   getWelcomeConfig,
   setWelcomeConfig,
   resetWelcomeConfig,
+  getChatSettings,
+  updateChatSettings,
   recordLidMapping,
   resolveLidToPn,
   setReplySession,
@@ -31,6 +45,7 @@ import {
 import {
   downloadTargetMedia,
   sendMediaFile,
+  sendPresence,
   safeRmDir,
   react,
 } from "../mediaSender.js";
@@ -542,6 +557,7 @@ export async function handleAnnounceCommand(sock, msg, argsText, isOwner) {
 
 // =========================================================================
 // --- GROUP MODERATION: FILTERS, NOTES, WELCOME, KICK/BAN, TAGALL/HIDETAG ---
+//     (Full Telegram / Rose parity + WhatsApp Anti-Spam Jeda & Cooldown)
 // =========================================================================
 
 async function requireAdminOrOwner(sock, msg, senderJid, isGroup, isOwner) {
@@ -555,19 +571,393 @@ async function requireAdminOrOwner(sock, msg, senderJid, isGroup, isOwner) {
   return { ok: true, ...st };
 }
 
+// --- WhatsApp Anti-Spam Pacing & Cooldown Engine ---
+const modChatQueue = new Map(); // chatJid -> Promise chain
+const modLastSentAt = new Map(); // chatJid -> timestamp of last sent mod reply
+const modTriggerCooldown = new Map(); // `${chatJid}:${kind}:${key}` -> timestamp
+const modChatPassiveCooldown = new Map(); // chatJid -> timestamp
+const modChatRateWindow = new Map(); // chatJid -> Array<timestamp> (sliding 60s)
+const pendingWelcomeBatches = new Map(); // groupJid -> { participants: Set<string>, timer }
+
+function sleepMs(ms) {
+  return new Promise((r) => setTimeout(r, Math.max(0, ms)));
+}
+
+function randomJitterMs(minMs, maxMs) {
+  const lo = Math.max(0, Number(minMs) || 0);
+  const hi = Math.max(lo, Number(maxMs) || lo);
+  return lo + Math.floor(Math.random() * (hi - lo + 1));
+}
+
+function getEffectiveTriggerCooldownMs(chatJid, isGroup) {
+  const cfg = getChatSettings(chatJid);
+  const configured = Number(cfg?.modCooldownMs || 0);
+  if (configured >= 3000) return configured;
+  return isGroup ? MOD_TRIGGER_COOLDOWN_MS : 2500;
+}
+
+/**
+ * Check whether a passive moderation trigger (filter or #note) is allowed right now
+ * without risking WhatsApp spam/flood detection.
+ */
+function canFirePassiveTrigger(chatJid, kind, key, isGroup) {
+  const now = Date.now();
+  const trigCdMs = getEffectiveTriggerCooldownMs(chatJid, isGroup);
+  const chatCdMs = isGroup ? MOD_CHAT_COOLDOWN_MS : 1200;
+
+  // 1. Per-trigger cooldown (prevents spamming same keyword or #note)
+  const trigKey = `${chatJid}:${kind}:${key}`;
+  const lastTrig = modTriggerCooldown.get(trigKey) || 0;
+  if (now - lastTrig < trigCdMs) return false;
+
+  // 2. Per-chat passive gap cooldown (prevents back-to-back flood across different triggers)
+  const lastChat = modChatPassiveCooldown.get(chatJid) || 0;
+  if (now - lastChat < chatCdMs) return false;
+
+  // 3. Per-group 60s sliding window cap
+  if (isGroup) {
+    const arr = (modChatRateWindow.get(chatJid) || []).filter((ts) => now - ts < 60000);
+    if (arr.length >= MOD_RATE_LIMIT_PER_MIN) {
+      modChatRateWindow.set(chatJid, arr);
+      return false;
+    }
+    arr.push(now);
+    modChatRateWindow.set(chatJid, arr);
+  }
+
+  modTriggerCooldown.set(trigKey, now);
+  modChatPassiveCooldown.set(chatJid, now);
+  return true;
+}
+
+/**
+ * Serialize & pace outgoing moderation replies per chat with human-like typing delay
+ * so WhatsApp never sees instantaneous burst replies from filters/notes/welcome.
+ */
+function enqueueModSend(chatJid, isGroup, presenceType, taskFn) {
+  const prev = modChatQueue.get(chatJid) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      const minGap = isGroup ? Math.max(2200, MOD_CHAT_COOLDOWN_MS - 800) : 900;
+      const lastSent = modLastSentAt.get(chatJid) || 0;
+      const elapsed = Date.now() - lastSent;
+      if (elapsed < minGap) {
+        await sleepMs(minGap - elapsed + randomJitterMs(150, 500));
+      }
+
+      const delayMs = isGroup
+        ? randomJitterMs(MOD_REPLY_DELAY_MIN_MS, MOD_REPLY_DELAY_MAX_MS)
+        : randomJitterMs(700, 1400);
+
+      if (presenceType) {
+        await sendPresenceTask(presenceType.sock, chatJid, presenceType.mode);
+      }
+      await sleepMs(delayMs);
+
+      try {
+        await taskFn();
+      } finally {
+        modLastSentAt.set(chatJid, Date.now());
+        if (presenceType) {
+          await sendPresenceTask(presenceType.sock, chatJid, "paused");
+        }
+      }
+    });
+
+  modChatQueue.set(chatJid, next);
+  next.finally(() => {
+    if (modChatQueue.get(chatJid) === next) modChatQueue.delete(chatJid);
+  });
+  return next;
+}
+
+async function sendPresenceTask(sock, jid, mode) {
+  try {
+    await sendPresence(sock, jid, mode);
+  } catch {
+    // ignore presence errors
+  }
+}
+
+// --- Persistent Moderation Media Storage ---
+function sanitizeDirSegment(raw) {
+  return String(raw || "chat").replace(/[^a-zA-Z0-9_.-]/g, "_").slice(0, 64) || "chat";
+}
+
+function getMediaKindBadge(entry) {
+  if (!entry || typeof entry !== "object" || !entry.media) return "";
+  const m = entry.media;
+  if (m.kind === "sticker") return m.isAnimated ? " _(stiker animasi)_" : " _(stiker)_";
+  if (m.kind === "image") return " _(foto)_";
+  if (m.kind === "video") return m.gifPlayback ? " _(gif)_" : " _(video)_";
+  if (m.kind === "audio") return m.ptt ? " _(vn)_" : " _(audio)_";
+  if (m.kind === "document") return " _(dokumen)_";
+  return " _(media)_";
+}
+
+async function persistModerationMedia(sock, msg, chatJid, prefix) {
+  const downloaded = await downloadTargetMedia(sock, msg, {
+    allowSelf: true,
+    allowQuoted: true,
+    prefix: "mod_in",
+  });
+  if (!downloaded) return null;
+
+  try {
+    const chatDir = path.join(SAVED_MEDIA_DIR, sanitizeDirSegment(chatJid));
+    fs.mkdirSync(chatDir, { recursive: true });
+
+    const ext = path.extname(downloaded.filePath) || ".bin";
+    const safePrefix = String(prefix || "mod").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 28) || "mod";
+    const destName = `${safePrefix}_${Date.now()}_${Math.floor(Math.random() * 10000)}${ext}`;
+    const destPath = path.join(chatDir, destName);
+
+    fs.copyFileSync(downloaded.filePath, destPath);
+    return {
+      filePath: destPath,
+      kind: downloaded.kind,
+      mime: downloaded.mime || "",
+      fileName: downloaded.fileName || destName,
+      ptt: Boolean(downloaded.ptt),
+      gifPlayback: Boolean(downloaded.gifPlayback),
+      isAnimated: Boolean(downloaded.isAnimated),
+    };
+  } finally {
+    if (downloaded.jobDir) safeRmDir(downloaded.jobDir);
+  }
+}
+
+function normalizeModEntry(raw, textField = "reply") {
+  if (typeof raw === "string") {
+    return { type: "text", text: raw, media: null };
+  }
+  if (!raw || typeof raw !== "object") {
+    return { type: "text", text: "", media: null };
+  }
+  const text = String(raw[textField] ?? raw.text ?? raw.reply ?? raw.message ?? "");
+  const media = raw.media && raw.media.filePath ? raw.media : null;
+  return {
+    type: media ? "media" : "text",
+    text,
+    media,
+  };
+}
+
+// --- Placeholder Fillings (matches Telegram moderation.py + legacy WA {user}/{group}) ---
+function renderFillings(templateText, { senderJid = "", senderName = "", chatTitle = "", participants = null } = {}) {
+  if (!templateText) return { text: "", mentions: [] };
+
+  const mentions = [];
+  let userMentionText = "";
+  let first = "";
+  let last = "";
+  let fullname = "";
+  let idStr = "";
+
+  if (Array.isArray(participants) && participants.length > 0) {
+    for (const p of participants) {
+      if (p) mentions.push(p);
+    }
+    const tags = participants.map((p) => `@${jidToNumber(p) || "user"}`);
+    userMentionText = tags.join(", ");
+    first = userMentionText;
+    fullname = userMentionText;
+    idStr = jidToNumber(participants[0]) || "";
+  } else {
+    const resolvedPn = resolveLidToPn(senderJid) || senderJid;
+    const num = jidToNumber(resolvedPn) || jidToNumber(senderJid);
+    idStr = num;
+    const cleanName = String(senderName || "").trim();
+    if (cleanName && !cleanName.startsWith("+")) {
+      const parts = cleanName.split(/\s+/);
+      first = parts[0] || cleanName;
+      last = parts.slice(1).join(" ");
+      fullname = cleanName;
+    } else {
+      first = num ? `@${num}` : "User";
+      fullname = first;
+    }
+    userMentionText = num ? `@${num}` : first;
+  }
+
+  const groupLabel = chatTitle || "grup ini";
+  const usesMentionTag = /\{(mention|user|username)\}/i.test(templateText);
+  if (usesMentionTag && !mentions.length && senderJid) {
+    mentions.push(senderJid);
+  }
+
+  const out = String(templateText)
+    .replace(/\{first\}/gi, first)
+    .replace(/\{last\}/gi, last)
+    .replace(/\{fullname\}/gi, fullname)
+    .replace(/\{username\}/gi, userMentionText)
+    .replace(/\{mention\}/gi, userMentionText)
+    .replace(/\{user\}/gi, userMentionText)
+    .replace(/\{chatname\}/gi, groupLabel)
+    .replace(/\{group\}/gi, groupLabel)
+    .replace(/\{id\}/gi, idStr);
+
+  return { text: out, mentions };
+}
+
+async function sendStoredModEntry(sock, chatJid, entryObj, { quoted = undefined, fillingsCtx = null } = {}) {
+  const rendered = fillingsCtx
+    ? renderFillings(entryObj.text, fillingsCtx)
+    : { text: entryObj.text || "", mentions: [] };
+  const text = rendered.text;
+  const mentions = rendered.mentions;
+
+  if (entryObj.media?.filePath && fs.existsSync(entryObj.media.filePath)) {
+    const m = entryObj.media;
+    return sendMediaFile(sock, chatJid, m.filePath, {
+      quoted,
+      caption: text || "",
+      asSticker: m.kind === "sticker",
+      ptt: Boolean(m.ptt),
+      gifPlayback: Boolean(m.gifPlayback),
+      forceDoc: m.kind === "document",
+      fileName: m.fileName || "",
+      mimetype: m.mime || "",
+      mentions,
+    });
+  }
+
+  if (text) {
+    const payload = mentions.length ? { text, mentions } : { text };
+    return sock.sendMessage(chatJid, payload, quoted ? { quoted } : {});
+  }
+  return null;
+}
+
+async function getGroupSubjectSafe(sock, chatJid, isGroup) {
+  if (!isGroup) return "chat ini";
+  try {
+    const meta = await sock.groupMetadata(chatJid);
+    return meta?.subject || "grup ini";
+  } catch {
+    return "grup ini";
+  }
+}
+
+// --- Rose / Telegram-Exact Filter Trigger Parser & Unicode Word-Boundary Matcher ---
+export function parseFilterTriggers(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return { triggers: null, rest: "" };
+
+  // Multi-trigger syntax: (a, b, "c d") reply
+  if (s.startsWith("(")) {
+    const close = s.indexOf(")");
+    if (close === -1) return { triggers: null, rest: "" };
+    const inner = s.slice(1, close);
+    const rest = s.slice(close + 1).replace(/^\s*\|\s*/, "").trim();
+    const triggers = [];
+    const re = /\s*"([^"]+)"|([^,]+)/g;
+    let m;
+    while ((m = re.exec(inner)) !== null) {
+      const val = (m[1] || m[2] || "").trim().toLowerCase();
+      if (val) triggers.push(val);
+    }
+    return triggers.length ? { triggers: [...new Set(triggers)], rest } : { triggers: null, rest: "" };
+  }
+
+  // Quoted phrase syntax: "frasa panjang" reply
+  if (s.startsWith('"')) {
+    const m = s.match(/^"([^"]+)"\s*([\s\S]*)$/);
+    if (!m) return { triggers: null, rest: "" };
+    const trig = m[1].trim().toLowerCase();
+    const rest = (m[2] || "").replace(/^\|\s*/, "").trim();
+    return trig ? { triggers: [trig], rest } : { triggers: null, rest: "" };
+  }
+
+  // Legacy WA pipe syntax: kata kunci | balasan
+  if (s.includes("|")) {
+    const idx = s.indexOf("|");
+    const trig = s.slice(0, idx).trim().toLowerCase();
+    const rest = s.slice(idx + 1).trim();
+    return trig ? { triggers: [trig], rest } : { triggers: null, rest: "" };
+  }
+
+  // Standard single-word syntax: kata balasan
+  const m = s.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+  if (!m) return { triggers: null, rest: "" };
+  return { triggers: [m[1].toLowerCase()], rest: (m[2] || "").trim() };
+}
+
+const URL_STRIP_RE = /https?:\/\/\S+|www\.\S+/gi;
+const WORD_CHAR_RE = /^[\p{L}\p{N}_]$/u;
+const compiledTriggerCache = new Map();
+
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function getCompiledTriggerRegex(trig) {
+  let re = compiledTriggerCache.get(trig);
+  if (re) return re;
+  const chars = Array.from(trig);
+  const left = chars.length && WORD_CHAR_RE.test(chars[0]) ? "(?<![\\p{L}\\p{N}_])" : "";
+  const right = chars.length && WORD_CHAR_RE.test(chars[chars.length - 1]) ? "(?![\\p{L}\\p{N}_])" : "";
+  re = new RegExp(`${left}${escapeRegex(trig)}${right}`, "iu");
+  if (compiledTriggerCache.size > 512) {
+    const oldest = compiledTriggerCache.keys().next().value;
+    if (oldest) compiledTriggerCache.delete(oldest);
+  }
+  compiledTriggerCache.set(trig, re);
+  return re;
+}
+
+export function filterMatches(trigger, messageText) {
+  if (!trigger || !messageText) return false;
+  const trig = String(trigger).trim().toLowerCase();
+  if (!trig) return false;
+  const msgLower = String(messageText).toLowerCase();
+
+  if (trig.startsWith("exact:")) {
+    const target = trig.slice("exact:".length).trim();
+    return Boolean(target) && msgLower.trim() === target;
+  }
+
+  if (trig.startsWith("prefix:")) {
+    const target = trig.slice("prefix:".length).trim();
+    if (!target) return false;
+    const chars = Array.from(target);
+    const right = chars.length && WORD_CHAR_RE.test(chars[chars.length - 1]) ? "(?![\\p{L}\\p{N}_])" : "";
+    return new RegExp(`^\\s*${escapeRegex(target)}${right}`, "iu").test(msgLower);
+  }
+
+  if (trig.startsWith("contains:")) {
+    const target = trig.slice("contains:".length).trim();
+    return Boolean(target) && msgLower.includes(target);
+  }
+
+  // Avoid false triggers from words embedded inside URLs unless trigger itself is URL-like
+  let haystack = msgLower;
+  if (!trig.includes("http") && !trig.includes("://") && !trig.includes(".")) {
+    haystack = haystack.replace(URL_STRIP_RE, " ");
+  }
+  return getCompiledTriggerRegex(trig).test(haystack);
+}
+
+// =========================================================================
+// --- COMMAND HANDLERS: FILTERS, NOTES, WELCOME, MODDELAY ---
+// =========================================================================
+
 export async function handleFilterCommands(sock, msg, cmd, argsText, senderJid, isGroup, isOwner) {
   const jid = msg.key.remoteJid;
+  const scope = isGroup ? "grup ini" : "chat ini";
 
   if (cmd === "filters") {
     const map = getChatFilters(jid);
-    const keys = Object.keys(map);
-    if (!keys.length) {
-      await sock.sendMessage(jid, { text: "📋 Belum ada filter aktif di chat ini." }, { quoted: msg });
+    const entries = Object.entries(map).sort((a, b) => a[0].localeCompare(b[0]));
+    if (!entries.length) {
+      await sock.sendMessage(jid, { text: `ℹ️ Belum ada filter aktif di ${scope}.` }, { quoted: msg });
       return;
     }
+    const listing = entries.map(([k, v]) => `• \`${k}\`${getMediaKindBadge(v)}`).join("\n");
     await sock.sendMessage(
       jid,
-      { text: `📋 *Daftar Filter (${keys.length}):*\n` + keys.map((k) => `• \`${k}\``).join("\n") },
+      { text: `📋 *Filter Aktif di ${scope} (${entries.length}):*\n${listing}` },
       { quoted: msg }
     );
     return;
@@ -578,181 +968,416 @@ export async function handleFilterCommands(sock, msg, cmd, argsText, senderJid, 
 
   if (cmd === "stopall") {
     clearAllChatFilters(jid);
-    await sock.sendMessage(jid, { text: "🧹 Semua filter di chat ini telah dihapus." }, { quoted: msg });
+    await sock.sendMessage(jid, { text: `🗑️ Semua filter di ${scope} sudah dihapus.` }, { quoted: msg });
     return;
   }
 
   if (cmd === "stop") {
-    const kw = argsText.trim().toLowerCase();
-    if (!kw) {
-      await sock.sendMessage(jid, { text: "ℹ️ Cara pakai: `/stop <kata_kunci>`" }, { quoted: msg });
+    const trimmed = argsText.trim();
+    if (!trimmed) {
+      await sock.sendMessage(jid, { text: '⚠️ Format: `/stop <kata>` atau `/stop "frasa"`' }, { quoted: msg });
       return;
     }
-    const ok = removeChatFilter(jid, kw);
+    const parsed = parseFilterTriggers(`${trimmed} x`);
+    const trig = parsed.triggers?.[0] || trimmed.toLowerCase();
+    const ok = removeChatFilter(jid, trig);
     await sock.sendMessage(
       jid,
-      { text: ok ? `✅ Filter \`${kw}\` dihapus.` : `⚠️ Filter \`${kw}\` tidak ditemukan.` },
+      { text: ok ? `🗑️ Filter \`${trig}\` dihapus.` : `❌ Filter \`${trig}\` tidak ditemukan di ${scope}.` },
       { quoted: msg }
     );
     return;
   }
 
-  // /filter <keyword> | <reply>  OR reply a message with `/filter <keyword>`
+  // /filter <trigger(s)> [reply] (with optional attached or replied media: sticker/photo/video/GIF/VN/audio/doc!)
+  if (!argsText.trim()) {
+    await sock.sendMessage(
+      jid,
+      {
+        text:
+          "⚠️ *Panduan Penggunaan Filter*\n\n" +
+          "• `/filter <kata> <balasan>` (atau `/filter kata | balasan`)\n" +
+          '• `/filter "frasa panjang" balasan`\n' +
+          '• `/filter (hi, halo, "selamat pagi") balasan`\n' +
+          "• *Mode presisi:* `exact:kata`, `prefix:kata`, `contains:kata`\n" +
+          "• *Dukung Media Penuh:* Kirim atau reply *stiker, foto, video, GIF, VN, audio, atau dokumen* lalu ketik `/filter <kata> [caption opsional]`!\n\n" +
+          "_Placeholder:_ `{first}`, `{fullname}`, `{mention}`, `{chatname}`, `{id}`",
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const { triggers, rest } = parseFilterTriggers(argsText);
+  if (!triggers?.length) {
+    await sock.sendMessage(jid, { text: "❌ Format filter tidak valid. Silakan periksa kembali." }, { quoted: msg });
+    return;
+  }
+
   const ctx = extractContextInfo(msg.message);
-  let kw = "";
-  let replyTxt = "";
-  if (argsText.includes("|")) {
-    const [left, ...rest] = argsText.split("|");
-    kw = left.trim().toLowerCase();
-    replyTxt = rest.join("|").trim();
-  } else if (ctx?.quotedMessage && argsText.trim()) {
-    kw = argsText.trim().toLowerCase();
-    replyTxt = extractMessageText(ctx.quotedMessage);
-  } else {
-    const firstSpace = argsText.indexOf(" ");
-    if (firstSpace !== -1) {
-      kw = argsText.slice(0, firstSpace).trim().toLowerCase();
-      replyTxt = argsText.slice(firstSpace + 1).trim();
-    }
+  let savedReply = rest.trim();
+  if (!savedReply && ctx?.quotedMessage) {
+    savedReply = extractMessageText(ctx.quotedMessage).trim();
   }
 
-  if (!kw || !replyTxt) {
+  const savedMedia = await persistModerationMedia(sock, msg, jid, `filter_${triggers[0]}`);
+  if (!savedMedia && !savedReply) {
     await sock.sendMessage(
       jid,
-      { text: "ℹ️ Cara pakai:\n• `/filter halo | Halo juga bro!`\n• Atau reply pesan lalu ketik `/filter <kata_kunci>`" },
+      { text: "❌ Balasannya mana? Kasih teks balasan atau kirim/reply pesan/stiker/media." },
       { quoted: msg }
     );
     return;
   }
 
-  setChatFilter(jid, kw, replyTxt);
-  await sock.sendMessage(jid, { text: `✅ Filter \`${kw}\` disimpan!` }, { quoted: msg });
+  const entry = savedMedia
+    ? { type: "media", reply: savedReply || "", media: savedMedia }
+    : { type: "text", reply: savedReply };
+
+  for (const t of triggers) {
+    setChatFilter(jid, t, entry);
+  }
+
+  const shown = triggers.map((t) => `\`${t}\``).join(", ");
+  const badge = getMediaKindBadge(entry);
+  await sock.sendMessage(
+    jid,
+    { text: `✅ Filter berhasil disimpan permanen untuk: ${shown}${badge}` },
+    { quoted: msg }
+  );
 }
 
-export async function handleNoteCommands(sock, msg, cmd, argsText, senderJid, isGroup, isOwner) {
+function buildQuotedMessageObj(msg) {
+  const ctx = extractContextInfo(msg.message);
+  if (ctx?.stanzaId && ctx?.quotedMessage) {
+    return {
+      key: {
+        remoteJid: msg.key.remoteJid,
+        id: ctx.stanzaId,
+        participant: ctx.participant || undefined,
+        fromMe: false,
+      },
+      message: ctx.quotedMessage,
+    };
+  }
+  return msg;
+}
+
+async function deliverNote(sock, msg, name, { silentIfMissing = false, senderJid = "", senderName = "", isGroup = false, isPassive = false } = {}) {
   const jid = msg.key.remoteJid;
+  const cleanName = String(name || "").replace(/^#/, "").trim().toLowerCase();
+  if (!cleanName || cleanName.startsWith("__")) return false;
+
+  if (!getNoteReplySetting(jid)) return false;
+
+  const map = getChatNotes(jid);
+  const rawNote = map[cleanName];
+  if (!rawNote) {
+    if (!silentIfMissing) {
+      await sock.sendMessage(jid, { text: `❌ Note \`${cleanName}\` tidak ditemukan.` }, { quoted: msg });
+    }
+    return false;
+  }
+
+  // Apply WhatsApp anti-spam cooldown & pacing on #note / /get delivery!
+  if (!canFirePassiveTrigger(jid, "note", cleanName, isGroup)) {
+    return true;
+  }
+
+  const entry = normalizeModEntry(rawNote, "text");
+  const chatTitle = await getGroupSubjectSafe(sock, jid, isGroup);
+  const quotedTarget = buildQuotedMessageObj(msg);
+  const presenceMode = entry.media?.ptt ? "recording" : "composing";
+
+  await enqueueModSend(jid, isGroup, { sock, mode: presenceMode }, async () => {
+    await sendStoredModEntry(sock, jid, entry, {
+      quoted: quotedTarget,
+      fillingsCtx: { senderJid, senderName, chatTitle },
+    });
+  });
+  return true;
+}
+
+export async function handleNoteCommands(sock, msg, cmd, argsText, senderJid, senderName, isGroup, isOwner) {
+  const jid = msg.key.remoteJid;
+  const scope = isGroup ? "grup ini" : "chat ini";
 
   if (cmd === "notes") {
+    if (!getNoteReplySetting(jid)) return;
     const map = getChatNotes(jid);
-    const keys = Object.keys(map);
-    if (!keys.length) {
-      await sock.sendMessage(jid, { text: "📝 Belum ada catatan tersimpan di chat ini." }, { quoted: msg });
+    const entries = Object.entries(map)
+      .filter(([k]) => !k.startsWith("__"))
+      .sort((a, b) => a[0].localeCompare(b[0]));
+    if (!entries.length) {
+      await sock.sendMessage(jid, { text: `ℹ️ Belum ada note di ${scope}.` }, { quoted: msg });
       return;
     }
+    const listing = entries.map(([k, v]) => `• \`#${k}\`${getMediaKindBadge(v)}`).join("\n");
     await sock.sendMessage(
       jid,
-      { text: `📝 *Daftar Notes (${keys.length}):*\n` + keys.map((k) => `• \`#${k}\``).join("\n") + "\n\n_Ketik `#nama` atau `/get nama` untuk membuka._" },
+      { text: `📋 *Note Tersimpan di ${scope} (${entries.length}):*\n${listing}\n\n_Ambil dengan \`#nama\` atau \`/get nama\`._` },
       { quoted: msg }
     );
     return;
   }
 
   if (cmd === "get") {
-    const key = argsText.trim().replace(/^#/, "").toLowerCase();
-    const map = getChatNotes(jid);
-    if (!key || !map[key]) {
-      await sock.sendMessage(jid, { text: `⚠️ Note \`${key || "-"}\` tidak ditemukan.` }, { quoted: msg });
+    const key = argsText.trim().split(/\s+/)[0] || "";
+    if (!key) {
+      await sock.sendMessage(jid, { text: "⚠️ Format: `/get <nama_note>` atau ketik `#nama_note`" }, { quoted: msg });
       return;
     }
-    await sock.sendMessage(jid, { text: map[key] }, { quoted: msg });
+    await deliverNote(sock, msg, key, { silentIfMissing: false, senderJid, senderName, isGroup, isPassive: false });
     return;
   }
 
   const perm = await requireAdminOrOwner(sock, msg, senderJid, isGroup, isOwner);
   if (!perm.ok) return;
 
-  if (cmd === "clear") {
-    const key = argsText.trim().replace(/^#/, "").toLowerCase();
-    const ok = key ? removeChatNote(jid, key) : false;
-    await sock.sendMessage(
-      jid,
-      { text: ok ? `✅ Note \`#${key}\` dihapus.` : `⚠️ Note \`#${key || "-"}\` tidak ditemukan.` },
-      { quoted: msg }
-    );
-    return;
-  }
-
-  // /save <name> <content> OR reply message with `/save <name>`
-  const ctx = extractContextInfo(msg.message);
-  let name = "";
-  let content = "";
-  if (ctx?.quotedMessage && argsText.trim() && !argsText.trim().includes(" ")) {
-    name = argsText.trim().replace(/^#/, "").toLowerCase();
-    content = extractMessageText(ctx.quotedMessage);
-  } else {
-    const sp = argsText.indexOf(" ");
-    if (sp !== -1) {
-      name = argsText.slice(0, sp).trim().replace(/^#/, "").toLowerCase();
-      content = argsText.slice(sp + 1).trim();
+  if (cmd === "notereply" || cmd === "notesreply") {
+    const arg = argsText.trim().toLowerCase();
+    if (!arg) {
+      const cur = getNoteReplySetting(jid);
+      const statusStr = cur ? "🟢 AKTIF (merespons #note, /get, /notes)" : "🔴 NONAKTIF (silent / tidak merespons note)";
+      await sock.sendMessage(
+        jid,
+        { text: `ℹ️ *Status Note Reply:* ${statusStr}\n\nGunakan \`/notereply on\` atau \`/notereply off\`.` },
+        { quoted: msg }
+      );
+      return;
     }
-  }
-
-  if (!name || !content) {
+    if (!["on", "off"].includes(arg)) {
+      await sock.sendMessage(jid, { text: "⚠️ Format: `/notereply on` atau `/notereply off`" }, { quoted: msg });
+      return;
+    }
+    const enable = arg === "on";
+    setNoteReplySetting(jid, enable);
     await sock.sendMessage(
       jid,
-      { text: "ℹ️ Cara pakai:\n• `/save rules Jangan spam ya!`\n• Atau reply pesan lalu ketik `/save rules`" },
+      {
+        text: enable
+          ? "✅ Note Reply *diaktifkan*. Bot akan kembali merespons `#note`, `/get`, dan `/notes`."
+          : "✅ Note Reply *dinonaktifkan*. Bot tidak akan merespons `#note`, `/get`, maupun `/notes` di chat ini.",
+      },
       { quoted: msg }
     );
     return;
   }
 
-  setChatNote(jid, name, content);
-  await sock.sendMessage(jid, { text: `✅ Note \`#${name}\` berhasil disimpan!` }, { quoted: msg });
+  if (cmd === "clear") {
+    const key = argsText.trim().replace(/^#/, "").split(/\s+/)[0]?.toLowerCase() || "";
+    if (!key || key.startsWith("__")) {
+      await sock.sendMessage(jid, { text: "⚠️ Format: `/clear <nama_note>`" }, { quoted: msg });
+      return;
+    }
+    const ok = removeChatNote(jid, key);
+    await sock.sendMessage(
+      jid,
+      { text: ok ? `🗑️ Note \`#${key}\` berhasil dihapus.` : `❌ Note \`#${key}\` tidak ditemukan.` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  // /save <name> [text] (attach or reply sticker/photo/video/GIF/VN/audio/doc!)
+  const trimmed = argsText.trim();
+  const m = trimmed.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+  const name = m ? m[1].replace(/^#/, "").toLowerCase() : "";
+  let savedText = m ? (m[2] || "").trim() : "";
+
+  if (!name) {
+    await sock.sendMessage(
+      jid,
+      {
+        text:
+          "⚠️ *Panduan Simpan Note*\n\n" +
+          "• `/save <nama> <isi teks>`\n" +
+          "• Atau kirim/reply *stiker, foto, video, GIF, VN, audio, dokumen* + `/save <nama> [caption opsional]`",
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+  if (name.startsWith("__")) {
+    await sock.sendMessage(jid, { text: "❌ Nama note tidak boleh diawali dengan garis bawah (`__`)." }, { quoted: msg });
+    return;
+  }
+
+  const ctx = extractContextInfo(msg.message);
+  if (!savedText && ctx?.quotedMessage) {
+    savedText = extractMessageText(ctx.quotedMessage).trim();
+  }
+
+  const savedMedia = await persistModerationMedia(sock, msg, jid, `note_${name}`);
+  if (!savedMedia && !savedText) {
+    await sock.sendMessage(jid, { text: "❌ Isi note-nya mana? Kasih teks atau kirim/reply pesan/stiker/media." }, { quoted: msg });
+    return;
+  }
+
+  const entry = savedMedia
+    ? { type: "media", text: savedText || "", media: savedMedia }
+    : { type: "text", text: savedText };
+
+  setChatNote(jid, name, entry);
+  const badge = getMediaKindBadge(entry);
+  await sock.sendMessage(
+    jid,
+    { text: `✅ Note \`#${name}\`${badge} tersimpan permanen.\nAmbil lagi pakai \`/get ${name}\` atau \`#${name}\`.` },
+    { quoted: msg }
+  );
 }
 
-export async function handleWelcomeCommands(sock, msg, cmd, argsText, senderJid, isGroup, isOwner) {
+export async function handleWelcomeCommands(sock, msg, cmd, argsText, senderJid, senderName, isGroup, isOwner) {
   const jid = msg.key.remoteJid;
   if (!isGroup) {
-    await sock.sendMessage(jid, { text: "ℹ️ Perintah welcome hanya untuk grup." }, { quoted: msg });
+    await sock.sendMessage(jid, { text: "⚠️ Perintah welcome hanya bisa dipakai di grup." }, { quoted: msg });
     return;
   }
+
+  if (cmd === "welcome") {
+    const arg = argsText.trim().toLowerCase();
+    const cfg = getWelcomeConfig(jid);
+
+    if (arg === "on" || arg === "off") {
+      const perm = await requireAdminOrOwner(sock, msg, senderJid, isGroup, isOwner);
+      if (!perm.ok) return;
+      setWelcomeConfig(jid, { enabled: arg === "on" });
+      await sock.sendMessage(
+        jid,
+        { text: arg === "on" ? "✅ Welcome message berhasil *diaktifkan*." : "🔕 Welcome message berhasil *dinonaktifkan*." },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (arg === "noformat") {
+      const rawText = cfg.message || DEFAULT_WELCOME_TEXT;
+      await sock.sendMessage(
+        jid,
+        { text: `👋 *Status Welcome:* ${cfg.enabled ? "🟢 AKTIF" : "🔴 NONAKTIF"}${getMediaKindBadge(cfg)}\n\`\`\`\n${rawText}\n\`\`\`` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    // Preview welcome message (with media if set)
+    const chatTitle = await getGroupSubjectSafe(sock, jid, true);
+    const entry = normalizeModEntry(cfg, "message");
+    await sock.sendMessage(
+      jid,
+      {
+        text:
+          `👋 *Status Welcome:* ${cfg.enabled ? "🟢 AKTIF" : "🔴 NONAKTIF"}${getMediaKindBadge(cfg)}\n` +
+          `• \`/welcome on\` | \`/welcome off\` | \`/welcome noformat\`\n` +
+          `• \`/setwelcome <teks>\` (atau reply/kirim media)\n` +
+          `• \`/resetwelcome\``,
+      },
+      { quoted: msg }
+    );
+    if (entry.media || entry.text) {
+      await sendStoredModEntry(sock, jid, entry, {
+        fillingsCtx: { senderJid, senderName, chatTitle },
+      });
+    }
+    return;
+  }
+
   const perm = await requireAdminOrOwner(sock, msg, senderJid, isGroup, isOwner);
   if (!perm.ok) return;
 
   if (cmd === "resetwelcome") {
     resetWelcomeConfig(jid);
-    await sock.sendMessage(jid, { text: "🔄 Pesan welcome di-reset ke default." }, { quoted: msg });
+    await sock.sendMessage(jid, { text: "✅ Welcome message dikembalikan ke default." }, { quoted: msg });
     return;
   }
 
   if (cmd === "setwelcome") {
-    const txt = argsText.trim();
-    if (!txt) {
+    const ctx = extractContextInfo(msg.message);
+    let savedText = argsText.trim();
+    if (!savedText && ctx?.quotedMessage) {
+      savedText = extractMessageText(ctx.quotedMessage).trim();
+    }
+    const savedMedia = await persistModerationMedia(sock, msg, jid, "welcome");
+
+    if (!savedMedia && !savedText) {
       await sock.sendMessage(
         jid,
-        { text: "ℹ️ Cara pakai: `/setwelcome Selamat datang {user} di {group}!`" },
+        {
+          text:
+            "⚠️ *Panduan Set Welcome*\n\n" +
+            "• `/setwelcome <teks>`\n" +
+            "• Atau kirim/reply *stiker, foto, video, GIF, VN, dokumen* + `/setwelcome [teks opsional]`\n\n" +
+            "*Placeholder yang didukung:*\n" +
+            "`{first}`, `{last}`, `{fullname}`, `{username}`, `{mention}`, `{user}`, `{chatname}`, `{group}`, `{id}`",
+        },
         { quoted: msg }
       );
       return;
     }
-    setWelcomeConfig(jid, { enabled: true, message: txt });
-    await sock.sendMessage(jid, { text: `✅ Pesan welcome diperbarui & diaktifkan!\n\n_${txt}_` }, { quoted: msg });
-    return;
-  }
 
-  // /welcome [on|off]
+    const updated = setWelcomeConfig(jid, {
+      enabled: true,
+      type: savedMedia ? "media" : "text",
+      message: savedText || "",
+      media: savedMedia || null,
+    });
+    await sock.sendMessage(
+      jid,
+      { text: `✅ Welcome message disimpan permanen & *diaktifkan*!${getMediaKindBadge(updated)}` },
+      { quoted: msg }
+    );
+  }
+}
+
+export async function handleModDelayCommand(sock, msg, argsText, senderJid, isGroup, isOwner) {
+  const jid = msg.key.remoteJid;
+  const perm = await requireAdminOrOwner(sock, msg, senderJid, isGroup, isOwner);
+  if (!perm.ok) return;
+
   const arg = argsText.trim().toLowerCase();
-  const cfg = getWelcomeConfig(jid);
-  if (arg === "on") {
-    setWelcomeConfig(jid, { enabled: true });
-    await sock.sendMessage(jid, { text: "✅ Welcome member baru *AKTIF*." }, { quoted: msg });
-  } else if (arg === "off") {
-    setWelcomeConfig(jid, { enabled: false });
-    await sock.sendMessage(jid, { text: "🔕 Welcome member baru *NONAKTIF*." }, { quoted: msg });
-  } else {
+  if (!arg) {
+    const curTrigSec = (getEffectiveTriggerCooldownMs(jid, isGroup) / 1000).toFixed(1);
+    const minDelay = (MOD_REPLY_DELAY_MIN_MS / 1000).toFixed(1);
+    const maxDelay = (MOD_REPLY_DELAY_MAX_MS / 1000).toFixed(1);
+    const chatCd = (MOD_CHAT_COOLDOWN_MS / 1000).toFixed(1);
     await sock.sendMessage(
       jid,
       {
         text:
-          `👋 *Status Welcome:* ${cfg.enabled ? "🟢 AKTIF" : "🔴 NONAKTIF"}\n` +
-          `Pesan: _${cfg.message}_\n\n` +
-          `• \`/welcome on\` / \`/welcome off\`\n` +
-          `• \`/setwelcome <teks>\` (placeholder: \`{user}\`, \`{group}\`)\n` +
-          `• \`/resetwelcome\``,
+          "⏱️ *Pengaturan Jeda Anti-Spam Moderasi*\n\n" +
+          `• Jeda ketik acak: *${minDelay}–${maxDelay} detik*\n` +
+          `• Cooldown per trigger (filter/#note): *${curTrigSec} detik*\n` +
+          `• Jeda minimal antar balasan pasif: *${chatCd} detik*\n` +
+          `• Batas maksimal per menit (grup): *${MOD_RATE_LIMIT_PER_MIN} balasan/menit*\n\n` +
+          "_Ubah cooldown trigger:_ `/moddelay <3-120>` atau `/moddelay reset`",
       },
       { quoted: msg }
     );
+    return;
   }
+
+  if (arg === "reset" || arg === "default") {
+    updateChatSettings(jid, { modCooldownMs: 0 });
+    await sock.sendMessage(
+      jid,
+      { text: `✅ Cooldown trigger di-reset ke default (*${(MOD_TRIGGER_COOLDOWN_MS / 1000).toFixed(0)} detik*).` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const sec = parseFloat(arg);
+  if (Number.isNaN(sec) || sec < 3 || sec > 120) {
+    await sock.sendMessage(jid, { text: "⚠️ Masukkan angka jeda antara *3* sampai *120* detik (contoh: `/moddelay 10`)." }, { quoted: msg });
+    return;
+  }
+
+  updateChatSettings(jid, { modCooldownMs: Math.round(sec * 1000) });
+  await sock.sendMessage(
+    jid,
+    { text: `✅ Cooldown anti-spam filter & #note di chat ini diatur ke *${sec} detik* per trigger.` },
+    { quoted: msg }
+  );
 }
 
 export async function handleKickBanCommand(sock, msg, argsText, senderJid, isGroup, isOwner) {
@@ -821,33 +1446,51 @@ export async function handleTagCommands(sock, msg, cmd, argsText, senderJid, isG
 }
 
 // =========================================================================
-// --- PASSIVE TRIGGERS (#note & filters) + WELCOME EVENT ---
+// --- PASSIVE TRIGGERS (#note & filters) + BATCHED WELCOME EVENT ---
 // =========================================================================
 
-export async function handlePassiveTriggers(sock, msg, text) {
+export async function handlePassiveTriggers(sock, msg, text, senderJid = "", senderName = "", isGroup = false) {
   const jid = msg.key.remoteJid;
-  const trimmed = text.trim();
+  const trimmed = String(text || "").trim();
   if (!trimmed) return false;
 
-  // 1. #note trigger
-  if (trimmed.startsWith("#") && trimmed.length > 1) {
-    const noteKey = trimmed.slice(1).split(/\s+/)[0].toLowerCase();
-    const notes = getChatNotes(jid);
-    if (notes[noteKey]) {
-      await sock.sendMessage(jid, { text: notes[noteKey] }, { quoted: msg });
-      return true;
-    }
+  // 1. #note trigger (exact single-token hashtag like Telegram `^#(\S+)$`, respects /notereply)
+  const hashMatch = trimmed.match(/^#(\S+)$/);
+  if (hashMatch) {
+    const delivered = await deliverNote(sock, msg, hashMatch[1], {
+      silentIfMissing: true,
+      senderJid,
+      senderName,
+      isGroup,
+      isPassive: true,
+    });
+    if (delivered) return true;
   }
 
-  // 2. Keyword filter trigger (whole-word case-insensitive match)
+  // Ignore command prefixes & hashtags for keyword filters
+  if (/^[/!.#]/.test(trimmed)) return false;
+
+  // 2. Keyword filter trigger (longest/most-specific first, exact Unicode word-boundary, anti-spam paced!)
   const filters = getChatFilters(jid);
-  const low = trimmed.toLowerCase();
-  for (const [kw, replyTxt] of Object.entries(filters)) {
-    if (!kw) continue;
-    const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(`(?:^|\\s)${escaped}(?:$|\\s|[.,!?])`, "i");
-    if (low === kw || re.test(low)) {
-      await sock.sendMessage(jid, { text: replyTxt }, { quoted: msg });
+  const sortedEntries = Object.entries(filters).sort((a, b) => b[0].length - a[0].length);
+  if (!sortedEntries.length) return false;
+
+  for (const [trigger, rawEntry] of sortedEntries) {
+    if (!trigger) continue;
+    if (filterMatches(trigger, trimmed)) {
+      if (!canFirePassiveTrigger(jid, "filter", trigger, isGroup)) {
+        return true; // Matched but rate-limited/cooldown -> drop silently to prevent WA spam!
+      }
+      const entry = normalizeModEntry(rawEntry, "reply");
+      const chatTitle = await getGroupSubjectSafe(sock, jid, isGroup);
+      const presenceMode = entry.media?.ptt ? "recording" : "composing";
+
+      await enqueueModSend(jid, isGroup, { sock, mode: presenceMode }, async () => {
+        await sendStoredModEntry(sock, jid, entry, {
+          quoted: msg,
+          fillingsCtx: { senderJid, senderName, chatTitle },
+        });
+      });
       return true;
     }
   }
@@ -857,24 +1500,38 @@ export async function handlePassiveTriggers(sock, msg, text) {
 export async function handleGroupParticipantsUpdate(sock, update) {
   try {
     if (update.action !== "add" || !update.id || !update.participants?.length) return;
-    const cfg = getWelcomeConfig(update.id);
+    const groupJid = update.id;
+    if (!isGroupModuleAllowed(groupJid, "moderation")) return;
+    const cfg = getWelcomeConfig(groupJid);
     if (!cfg.enabled) return;
 
-    let groupName = "Grup Ini";
-    try {
-      const meta = await sock.groupMetadata(update.id);
-      if (meta?.subject) groupName = meta.subject;
-    } catch {
-      // ignore
+    // Debounce & batch rapid joins within 2.5s into ONE welcome message (anti-spam!)
+    let batch = pendingWelcomeBatches.get(groupJid);
+    if (!batch) {
+      batch = { participants: new Set(), timer: null };
+      pendingWelcomeBatches.set(groupJid, batch);
     }
+    for (const p of update.participants) {
+      if (p) batch.participants.add(p);
+    }
+    if (batch.timer) clearTimeout(batch.timer);
 
-    const mentions = update.participants;
-    const userTags = mentions.map((u) => `@${jidToNumber(u)}`).join(", ");
-    const msgText = String(cfg.message || "")
-      .replace(/\{user\}/gi, userTags)
-      .replace(/\{group\}/gi, groupName);
+    batch.timer = setTimeout(() => {
+      pendingWelcomeBatches.delete(groupJid);
+      const joined = Array.from(batch.participants);
+      if (!joined.length) return;
 
-    await sock.sendMessage(update.id, { text: msgText, mentions });
+      const freshCfg = getWelcomeConfig(groupJid);
+      if (!freshCfg.enabled) return;
+
+      enqueueModSend(groupJid, true, { sock, mode: freshCfg.media?.ptt ? "recording" : "composing" }, async () => {
+        const chatTitle = await getGroupSubjectSafe(sock, groupJid, true);
+        const entry = normalizeModEntry(freshCfg, "message");
+        await sendStoredModEntry(sock, groupJid, entry, {
+          fillingsCtx: { chatTitle, participants: joined },
+        });
+      }).catch((err) => console.error("[Welcome] Send error:", err.message));
+    }, 2500);
   } catch (err) {
     console.error("[Welcome] Error:", err.message);
   }

@@ -1,6 +1,6 @@
 import fs from "fs";
 import path from "path";
-import { DB_DIR } from "./config.js";
+import { DB_DIR, SAVED_MEDIA_DIR } from "./config.js";
 
 class JsonTable {
   constructor(filename, defaultValue = {}) {
@@ -139,61 +139,155 @@ export function listBlacklist() {
   return blacklistTbl.data.blocked || {};
 }
 
+// --- Saved Moderation Media Helpers ---
+function extractMediaPath(entry) {
+  if (!entry || typeof entry !== "object") return "";
+  return String(entry.media?.filePath || entry.filePath || "");
+}
+
+function isMediaPathStillReferenced(filePath, chatJid) {
+  if (!filePath) return false;
+  const checkMap = (m) => {
+    if (!m || typeof m !== "object") return false;
+    for (const [k, v] of Object.entries(m)) {
+      if (k === "__settings__") continue;
+      if (extractMediaPath(v) === filePath) return true;
+    }
+    return false;
+  };
+  if (checkMap(filtersTbl.data[chatJid])) return true;
+  if (checkMap(notesTbl.data[chatJid])) return true;
+  if (extractMediaPath(welcomeTbl.data[chatJid]) === filePath) return true;
+  return false;
+}
+
+export function deleteUnusedModMedia(filePath, chatJid) {
+  if (!filePath) return;
+  try {
+    const abs = path.resolve(filePath);
+    const root = path.resolve(SAVED_MEDIA_DIR) + path.sep;
+    if (!abs.startsWith(root)) return;
+    if (isMediaPathStillReferenced(filePath, chatJid)) return;
+    if (fs.existsSync(abs)) fs.unlinkSync(abs);
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
 // --- Filters ---
 export function getChatFilters(chatJid) {
   return filtersTbl.data[chatJid] || {};
 }
-export function setChatFilter(chatJid, keyword, reply) {
+export function setChatFilter(chatJid, keyword, entry) {
   if (!filtersTbl.data[chatJid]) filtersTbl.data[chatJid] = {};
-  filtersTbl.data[chatJid][keyword.toLowerCase()] = reply;
+  const k = keyword.toLowerCase();
+  const prevPath = extractMediaPath(filtersTbl.data[chatJid][k]);
+  filtersTbl.data[chatJid][k] = entry;
   filtersTbl.save();
+  if (prevPath && prevPath !== extractMediaPath(entry)) {
+    deleteUnusedModMedia(prevPath, chatJid);
+  }
 }
 export function removeChatFilter(chatJid, keyword) {
   const map = filtersTbl.data[chatJid];
-  if (!map || !(keyword.toLowerCase() in map)) return false;
-  delete map[keyword.toLowerCase()];
+  const k = keyword.toLowerCase();
+  if (!map || !(k in map)) return false;
+  const prevPath = extractMediaPath(map[k]);
+  delete map[k];
   filtersTbl.save();
+  if (prevPath) deleteUnusedModMedia(prevPath, chatJid);
   return true;
 }
 export function clearAllChatFilters(chatJid) {
+  const map = filtersTbl.data[chatJid] || {};
+  const oldPaths = Object.values(map).map(extractMediaPath).filter(Boolean);
   delete filtersTbl.data[chatJid];
   filtersTbl.save();
+  for (const p of new Set(oldPaths)) deleteUnusedModMedia(p, chatJid);
 }
 
 // --- Notes ---
 export function getChatNotes(chatJid) {
   return notesTbl.data[chatJid] || {};
 }
-export function setChatNote(chatJid, name, content) {
+export function setChatNote(chatJid, name, entry) {
   if (!notesTbl.data[chatJid]) notesTbl.data[chatJid] = {};
-  notesTbl.data[chatJid][name.toLowerCase()] = content;
+  const k = name.toLowerCase();
+  const prevPath = extractMediaPath(notesTbl.data[chatJid][k]);
+  notesTbl.data[chatJid][k] = entry;
   notesTbl.save();
+  if (prevPath && prevPath !== extractMediaPath(entry)) {
+    deleteUnusedModMedia(prevPath, chatJid);
+  }
 }
 export function removeChatNote(chatJid, name) {
   const map = notesTbl.data[chatJid];
-  if (!map || !(name.toLowerCase() in map)) return false;
-  delete map[name.toLowerCase()];
+  const k = name.toLowerCase();
+  if (!map || !(k in map) || k.startsWith("__")) return false;
+  const prevPath = extractMediaPath(map[k]);
+  delete map[k];
   notesTbl.save();
+  if (prevPath) deleteUnusedModMedia(prevPath, chatJid);
   return true;
+}
+export function getNoteReplySetting(chatJid) {
+  const settings = notesTbl.data[chatJid]?.__settings__;
+  if (!settings || typeof settings.reply !== "boolean") return true;
+  return settings.reply;
+}
+export function setNoteReplySetting(chatJid, enabled) {
+  if (!notesTbl.data[chatJid]) notesTbl.data[chatJid] = {};
+  if (!notesTbl.data[chatJid].__settings__ || typeof notesTbl.data[chatJid].__settings__ !== "object") {
+    notesTbl.data[chatJid].__settings__ = {};
+  }
+  notesTbl.data[chatJid].__settings__.reply = Boolean(enabled);
+  notesTbl.save();
 }
 
 // --- Welcome ---
+export const DEFAULT_WELCOME_TEXT = "Hai {first}, selamat datang di *{chatname}*! 👋";
+
 export function getWelcomeConfig(groupJid) {
-  return (
-    welcomeTbl.data[groupJid] || {
+  const raw = welcomeTbl.data[groupJid];
+  if (!raw) {
+    return {
       enabled: false,
-      message: "👋 Selamat datang {user} di *{group}*! Semoga betah ya ✨",
-    }
-  );
+      type: "text",
+      message: DEFAULT_WELCOME_TEXT,
+      media: null,
+    };
+  }
+  return {
+    enabled: Boolean(raw.enabled),
+    type: raw.type || (raw.media ? "media" : "text"),
+    message: raw.message !== undefined ? raw.message : DEFAULT_WELCOME_TEXT,
+    media: raw.media || null,
+  };
 }
 export function setWelcomeConfig(groupJid, patch) {
-  welcomeTbl.data[groupJid] = { ...getWelcomeConfig(groupJid), ...patch };
+  const prev = getWelcomeConfig(groupJid);
+  const prevPath = extractMediaPath(prev);
+  const next = { ...prev, ...patch };
+  welcomeTbl.data[groupJid] = next;
   welcomeTbl.save();
-  return welcomeTbl.data[groupJid];
+  const nextPath = extractMediaPath(next);
+  if (prevPath && prevPath !== nextPath) {
+    deleteUnusedModMedia(prevPath, groupJid);
+  }
+  return next;
 }
 export function resetWelcomeConfig(groupJid) {
-  delete welcomeTbl.data[groupJid];
+  const prev = welcomeTbl.data[groupJid];
+  const prevPath = extractMediaPath(prev);
+  const keepEnabled = prev ? Boolean(prev.enabled) : false;
+  welcomeTbl.data[groupJid] = {
+    enabled: keepEnabled,
+    type: "text",
+    message: DEFAULT_WELCOME_TEXT,
+    media: null,
+  };
   welcomeTbl.save();
+  if (prevPath) deleteUnusedModMedia(prevPath, groupJid);
 }
 
 // --- AI Style & History ---
