@@ -6,8 +6,8 @@ import {
   getAiHistory,
   appendAiHistory,
   resetAiHistory,
-  formatChatContext,
   registerAiBotMessage,
+  getAiBotMessageInfo,
 } from "../store.js";
 import {
   react,
@@ -20,8 +20,22 @@ import { extractContextInfo, extractMessageText } from "../config.js";
 
 const DEFAULT_STYLE_LABEL = "Default (Santai Tongkrongan lo/gue)";
 
-export async function handleAiChat(sock, msg, promptText, { isReplyContinuation = false } = {}) {
+export function resolveAiUserKey(jid, senderNum = "", senderJid = "") {
+  const isGroup = String(jid || "").endsWith("@g.us");
+  const uid =
+    String(senderNum || "").replace(/\D+/g, "") ||
+    String(senderJid || jid || "user").split("@")[0].split(":")[0];
+  return isGroup ? `${jid}:u:${uid}` : `dm:${uid}`;
+}
+
+export async function handleAiChat(
+  sock,
+  msg,
+  promptText,
+  { isReplyContinuation = false, senderNum = "", senderJid = "" } = {}
+) {
   const jid = msg.key.remoteJid;
+  const aiKey = resolveAiUserKey(jid, senderNum, senderJid);
   let prompt = String(promptText || "").trim();
 
   // Check if replying to an image/sticker or attaching an image/sticker
@@ -29,10 +43,12 @@ export async function handleAiChat(sock, msg, promptText, { isReplyContinuation 
   const hasVision = media && ["image", "sticker"].includes(media.kind);
   const isStickerVision = media?.kind === "sticker";
 
-  // Grab quoted text context if user replied to someone else's text
+  // Grab quoted text context if replying to someone else's text OR another user's AI reply
   let quotedTextSnippet = "";
   const ctx = extractContextInfo(msg.message);
-  if (ctx?.quotedMessage && !isReplyContinuation) {
+  const quotedAiInfo = ctx?.stanzaId ? getAiBotMessageInfo(ctx.stanzaId) : null;
+  const isSameUserAiThread = Boolean(isReplyContinuation && (!quotedAiInfo?.userKey || quotedAiInfo.userKey === aiKey));
+  if (ctx?.quotedMessage && !isSameUserAiThread) {
     quotedTextSnippet = extractMessageText(ctx.quotedMessage).slice(0, 600);
   }
 
@@ -42,8 +58,8 @@ export async function handleAiChat(sock, msg, promptText, { isReplyContinuation 
       jid,
       {
         text:
-          "🤖 *AI Gemini Chat*\n\n" +
-          "• `/aigm <pertanyaan>` — Ngobrol santai bareng AI\n" +
+          "🤖 *AI Gemini Chat (Memori Per-User)*\n\n" +
+          "• `/aigm <pertanyaan>` — Ngobrol santai bareng AI (riwayat terpisah per user!)\n" +
           "• Reply foto/stiker + `/aigm <tanya>` — AI bisa lihat gambar & ekspresi stiker!\n" +
           "• Reply langsung balasan AI untuk lanjut ngobrol tanpa ketik `/aigm` lagi\n" +
           "• `/aigv <pertanyaan>` — Jawaban berupa Voice Note (PTT)\n" +
@@ -68,15 +84,15 @@ export async function handleAiChat(sock, msg, promptText, { isReplyContinuation 
   await react(sock, msg, "💭");
   await sendPresence(sock, jid, "composing");
 
-  const history = [...getAiHistory(jid), { role: "user", text: effectivePrompt }];
+  // Strictly per-user isolated history (no cross-user group chat bleed!)
+  const history = [...getAiHistory(aiKey), { role: "user", text: effectivePrompt }];
   const style = getAiStyle(jid);
-  const chatContext = formatChatContext(jid, 15);
 
   try {
     const res = await worker.aiChat({
       history,
       style,
-      chatContext,
+      chatContext: "",
       mediaPath: hasVision ? media.filePath : "",
       mimeType: hasVision ? media.mime : "image/jpeg",
     });
@@ -91,10 +107,10 @@ export async function handleAiChat(sock, msg, promptText, { isReplyContinuation 
       return;
     }
 
-    appendAiHistory(jid, effectivePrompt, res.text);
+    appendAiHistory(aiKey, effectivePrompt, res.text);
     const sent = await sock.sendMessage(jid, { text: res.text }, { quoted: msg });
     if (sent?.key?.id) {
-      registerAiBotMessage(sent.key.id, jid);
+      registerAiBotMessage(sent.key.id, jid, aiKey);
     }
     await react(sock, msg, "");
   } finally {
@@ -102,8 +118,9 @@ export async function handleAiChat(sock, msg, promptText, { isReplyContinuation 
   }
 }
 
-export async function handleAiVoice(sock, msg, promptText) {
+export async function handleAiVoice(sock, msg, promptText, { senderNum = "", senderJid = "" } = {}) {
   const jid = msg.key.remoteJid;
+  const aiKey = resolveAiUserKey(jid, senderNum, senderJid);
   const prompt = String(promptText || "").trim();
   const media = await downloadTargetMedia(sock, msg, { allowSelf: true, allowQuoted: true, prefix: "aiv" });
   const hasVision = media && ["image", "sticker"].includes(media.kind);
@@ -122,7 +139,7 @@ export async function handleAiVoice(sock, msg, promptText) {
   await sendPresence(sock, jid, "recording");
 
   const effectivePrompt = prompt || "Komentarin gambar ini dengan singkat dan santai!";
-  const history = [...getAiHistory(jid), { role: "user", text: effectivePrompt }];
+  const history = [...getAiHistory(aiKey), { role: "user", text: effectivePrompt }];
   const style = getAiStyle(jid);
 
   let res = null;
@@ -136,9 +153,9 @@ export async function handleAiVoice(sock, msg, promptText) {
 
     if (!res.success) {
       if (res.fallback_text) {
-        appendAiHistory(jid, effectivePrompt, res.fallback_text);
+        appendAiHistory(aiKey, effectivePrompt, res.fallback_text);
         const sent = await sock.sendMessage(jid, { text: res.fallback_text }, { quoted: msg });
-        if (sent?.key?.id) registerAiBotMessage(sent.key.id, jid);
+        if (sent?.key?.id) registerAiBotMessage(sent.key.id, jid, aiKey);
       } else {
         await react(sock, msg, "❌");
         await sock.sendMessage(
@@ -150,9 +167,9 @@ export async function handleAiVoice(sock, msg, promptText) {
       return;
     }
 
-    if (res.text) appendAiHistory(jid, effectivePrompt, res.text);
+    if (res.text) appendAiHistory(aiKey, effectivePrompt, res.text);
     const sent = await sendMediaFile(sock, jid, res.file_path, { quoted: msg, ptt: true });
-    if (sent?.key?.id) registerAiBotMessage(sent.key.id, jid);
+    if (sent?.key?.id) registerAiBotMessage(sent.key.id, jid, aiKey);
     await react(sock, msg, "");
   } finally {
     if (media?.jobDir) safeRmDir(media.jobDir);
@@ -225,26 +242,28 @@ export async function handleSetStyle(sock, msg, argsText) {
   await sock.sendMessage(jid, { text: `✅ Style AI diubah jadi:\n_${val.slice(0, 400)}_` }, { quoted: msg });
 }
 
-export async function handleStatusAi(sock, msg) {
+export async function handleStatusAi(sock, msg, { senderNum = "", senderJid = "" } = {}) {
   const jid = msg.key.remoteJid;
+  const aiKey = resolveAiUserKey(jid, senderNum, senderJid);
   const style = getAiStyle(jid) || DEFAULT_STYLE_LABEL;
-  const histLen = getAiHistory(jid).length;
+  const histLen = getAiHistory(aiKey).length;
   await sock.sendMessage(
     jid,
     {
       text:
         `🧠 *Status AI Chat*\n` +
         `• Style: ${style}\n` +
-        `• Memori Percakapan: *${Math.floor(histLen / 2)}* giliran tersimpan\n` +
+        `• Memori Percakapan (Per-User): *${Math.floor(histLen / 2)}* giliran tersimpan\n` +
         `• Reply balasan AI kapan aja untuk lanjut ngobrol!\n` +
-        `• Ketik \`/resetai\` untuk hapus memori chat ini.`,
+        `• Ketik \`/resetai\` untuk hapus memori milikmu.`,
     },
     { quoted: msg }
   );
 }
 
-export async function handleResetAi(sock, msg) {
+export async function handleResetAi(sock, msg, { senderNum = "", senderJid = "" } = {}) {
   const jid = msg.key.remoteJid;
-  resetAiHistory(jid);
-  await sock.sendMessage(jid, { text: "🧹 Memori percakapan AI di chat ini sudah di-reset!" }, { quoted: msg });
+  const aiKey = resolveAiUserKey(jid, senderNum, senderJid);
+  resetAiHistory(aiKey);
+  await sock.sendMessage(jid, { text: "🧹 Memori percakapan AI milikmu sudah di-reset!" }, { quoted: msg });
 }

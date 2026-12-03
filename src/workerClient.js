@@ -89,7 +89,7 @@ export const worker = {
     ),
   aiDraw: (prompt) =>
     workerFetch("/ai/draw", { prompt }, 120000),
-  stickerMake: ({ filePath, mode = "sticker", packName, author, emoji = "✨", startOffset = 0 }) =>
+  stickerMake: ({ filePath, mode = "sticker", packName, author, emoji = "✨", startOffset = 0, maxDuration = 6 }) =>
     workerFetch(
       "/sticker/make",
       {
@@ -99,6 +99,7 @@ export const worker = {
         author,
         emoji,
         start_offset: startOffset,
+        max_duration: maxDuration,
       },
       120000
     ),

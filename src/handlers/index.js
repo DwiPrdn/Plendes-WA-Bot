@@ -39,6 +39,7 @@ import {
 } from "./ai.js";
 import {
   handleStickerCommand,
+  handleSoundStickerMixReply,
   handleToImgCommand,
   handleQuoteCommand,
 } from "./stickers.js";
@@ -69,6 +70,15 @@ import {
   handleTagCommands,
   handlePassiveTriggers,
 } from "./moderation.js";
+import {
+  handleSewaCommand,
+  handleRentalPkgReply,
+  tryHandlePaymentProof,
+  handleBatalOrderCommand,
+  handleMyBotCommand,
+  handlePairCommand,
+  handleRentalAdminCommand,
+} from "./rental.js";
 
 // Map every known command to its permission module
 const CMD_MODULE = {
@@ -89,6 +99,10 @@ const CMD_MODULE = {
   sticker: "stickers",
   snatch: "stickers",
   stiker: "stickers",
+  sa: "stickers",
+  saudio: "stickers",
+  stikeraudio: "stickers",
+  stickeraudio: "stickers",
   qu: "stickers",
   q: "stickers",
   quote: "stickers",
@@ -127,7 +141,42 @@ const CMD_MODULE = {
   tagall: "moderation",
 };
 
-const OWNER_ALWAYS_CMDS = new Set(["perm", "permlist", "groups", "listgrup", "ann", "bc", "broadcast", "bl", "unbl", "bllist", "id", "info"]);
+const RENTAL_ADMIN_CMDS = new Set([
+  "setqris",
+  "setpaynote",
+  "setslot",
+  "setprice",
+  "orders",
+  "bukti",
+  "acc",
+  "tolak",
+  "clients",
+  "addclient",
+  "tier",
+  "extend",
+  "stopclient",
+  "startclient",
+  "putus",
+  "logoutclient",
+  "kickclient",
+  "delclient",
+]);
+const RENTAL_CUSTOMER_CMDS = new Set([
+  "ubot",
+  "sewa",
+  "beli",
+  "order",
+  "userbot",
+  "mybot",
+  "ceksewa",
+  "pair",
+  "relink",
+  "batalorder",
+]);
+const OWNER_ALWAYS_CMDS = new Set([
+  "perm", "permlist", "groups", "listgrup", "ann", "bc", "broadcast", "bl", "unbl", "bllist", "id", "info",
+  ...RENTAL_ADMIN_CMDS,
+]);
 
 function formatTimeHHMM() {
   return new Intl.DateTimeFormat("en-GB", {
@@ -152,15 +201,18 @@ export async function handleIncomingMessage(sock, msg, botSentIds) {
     const isGroup = jid.endsWith("@g.us");
     const senderJid = isGroup ? msg.key.participant || msg.key.remoteJid : msg.key.remoteJid;
 
-    // Learn LID <-> Phone Number mappings from Baileys 6.7.x stanza attributes
+    // Learn LID <-> Phone Number mappings from Baileys v6/v7 stanza attributes
     if (msg.key.senderLid && msg.key.senderPn) {
       recordLidMapping(msg.key.senderLid, msg.key.senderPn);
     }
     if (msg.key.participantLid && msg.key.participantPn) {
       recordLidMapping(msg.key.participantLid, msg.key.participantPn);
     }
-    if (senderJid.endsWith("@lid") && (msg.key.participantPn || msg.key.senderPn)) {
-      recordLidMapping(senderJid, msg.key.participantPn || msg.key.senderPn);
+    if (senderJid.endsWith("@lid")) {
+      const altPn = msg.key.participantAlt || msg.key.remoteJidAlt || msg.key.participantPn || msg.key.senderPn;
+      if (altPn && String(altPn).endsWith("@s.whatsapp.net")) {
+        recordLidMapping(senderJid, altPn);
+      }
     }
 
     let resolvedPn =
@@ -225,32 +277,49 @@ export async function handleIncomingMessage(sock, msg, botSentIds) {
       return;
     }
 
-    // 2. Interactive Reply Sessions (Spotify Collection Picker / Music Platform / Racing Menu)
-    if (quotedId && !cmdObj && text) {
+    // 2. Interactive Reply Sessions (Sound Sticker Mix [supports media-only replies!] + text pickers)
+    if (quotedId && !cmdObj) {
       const session = getReplySession(quotedId);
       if (session && session.chatJid === jid) {
         if (!isGroup || !session.ownerNum || session.ownerNum === senderNum || isOwner) {
-          if (session.type === "spotify_collection") {
-            await handleSpotifyCollectionReply(sock, msg, text, session, quotedId);
+          if (session.type === "sound_sticker_mix") {
+            await handleSoundStickerMixReply(sock, msg, text, session, quotedId);
             return;
           }
-          if (session.type === "music_choice") {
-            await handleMusicChoiceReply(sock, msg, text, session, quotedId, senderNum);
-            return;
-          }
-          if (session.type === "yt_search_pick") {
-            await handleYouTubeSearchPickReply(sock, msg, text, session, quotedId, senderNum);
-            return;
-          }
-          if (session.type === "racing_menu") {
-            await handleRacingReply(sock, msg, text, session, quotedId);
-            return;
-          }
-          if (session.type === "perm_manager") {
-            await handlePermManagerReply(sock, msg, text, session, isOwner);
-            return;
+          if (text) {
+            if (session.type === "spotify_collection") {
+              await handleSpotifyCollectionReply(sock, msg, text, session, quotedId);
+              return;
+            }
+            if (session.type === "music_choice") {
+              await handleMusicChoiceReply(sock, msg, text, session, quotedId, senderNum);
+              return;
+            }
+            if (session.type === "yt_search_pick") {
+              await handleYouTubeSearchPickReply(sock, msg, text, session, quotedId, senderNum);
+              return;
+            }
+            if (session.type === "racing_menu") {
+              await handleRacingReply(sock, msg, text, session, quotedId);
+              return;
+            }
+            if (session.type === "perm_manager") {
+              await handlePermManagerReply(sock, msg, text, session, isOwner);
+              return;
+            }
+            if (session.type === "rental_pkg_pick") {
+              await handleRentalPkgReply(sock, msg, text, session, quotedId, senderNum, senderName);
+              return;
+            }
           }
         }
+      }
+    }
+
+    // 2b. Auto-capture payment proof screenshot in DM for active unpaid rental orders
+    if (!isGroup && !cmdObj) {
+      if (await tryHandlePaymentProof(sock, msg, senderNum, senderName, isGroup)) {
+        return;
       }
     }
 
@@ -260,6 +329,9 @@ export async function handleIncomingMessage(sock, msg, botSentIds) {
 
       // Owner-always administrative commands
       if (OWNER_ALWAYS_CMDS.has(cmd)) {
+        if (RENTAL_ADMIN_CMDS.has(cmd)) {
+          return handleRentalAdminCommand(sock, msg, cmd, argsText, args, isOwner);
+        }
         if (cmd === "perm") return handlePermCommand(sock, msg, args, isGroup, isOwner);
         if (cmd === "permlist" || cmd === "groups" || cmd === "listgrup") return handlePermListCommand(sock, msg, isOwner);
         if (cmd === "ann" || cmd === "bc" || cmd === "broadcast") return handleAnnounceCommand(sock, msg, argsText, isOwner);
@@ -270,6 +342,23 @@ export async function handleIncomingMessage(sock, msg, botSentIds) {
           if (!isGroup || isOwner || isGroupModuleAllowed(jid, "utilities")) {
             return handleIdInfoCommand(sock, msg, senderJid, senderName, isGroup, isOwner);
           }
+        }
+      }
+
+      // Customer Self-Service WA Userbot Rental commands (DM-focused)
+      if (RENTAL_CUSTOMER_CMDS.has(cmd)) {
+        if (!isOwner && !checkCooldown(`${jid}:${senderNum}:rental:${cmd}`, MAX_COOLDOWN_MS)) return;
+        if (["ubot", "sewa", "beli", "order", "userbot"].includes(cmd)) {
+          return handleSewaCommand(sock, msg, argsText, senderNum, senderName, isGroup);
+        }
+        if (cmd === "mybot" || cmd === "ceksewa") {
+          return handleMyBotCommand(sock, msg, senderNum, isGroup);
+        }
+        if (cmd === "pair" || cmd === "relink") {
+          return handlePairCommand(sock, msg, argsText, senderNum, isGroup, isOwner);
+        }
+        if (cmd === "batalorder") {
+          return handleBatalOrderCommand(sock, msg, senderNum, isGroup);
         }
       }
 
@@ -317,23 +406,28 @@ export async function handleIncomingMessage(sock, msg, botSentIds) {
 
         case "aigm":
         case "ai":
-          return handleAiChat(sock, msg, argsText);
+          return handleAiChat(sock, msg, argsText, { senderNum, senderJid });
         case "aigv":
-          return handleAiVoice(sock, msg, argsText);
+          return handleAiVoice(sock, msg, argsText, { senderNum, senderJid });
         case "draw":
           return handleAiDraw(sock, msg, argsText);
         case "setstyle":
           return handleSetStyle(sock, msg, argsText);
         case "statusai":
-          return handleStatusAi(sock, msg);
+          return handleStatusAi(sock, msg, { senderNum, senderJid });
         case "resetai":
-          return handleResetAi(sock, msg);
+          return handleResetAi(sock, msg, { senderNum, senderJid });
 
         case "s":
         case "sticker":
         case "snatch":
         case "stiker":
-          return handleStickerCommand(sock, msg, argsText);
+          return handleStickerCommand(sock, msg, argsText, { senderNum });
+        case "sa":
+        case "saudio":
+        case "stikeraudio":
+        case "stickeraudio":
+          return handleStickerCommand(sock, msg, argsText, { forceAudio: true, senderNum });
         case "qu":
         case "q":
         case "quote":
@@ -404,7 +498,7 @@ export async function handleIncomingMessage(sock, msg, botSentIds) {
     if (quotedId && isAiBotMessage(quotedId)) {
       if (!isGroup || isGroupModuleAllowed(jid, "ai")) {
         if (isOwner || checkCooldown(`${jid}:${senderNum}:ai`, MAX_COOLDOWN_MS)) {
-          await handleAiChat(sock, msg, text, { isReplyContinuation: true });
+          await handleAiChat(sock, msg, text, { isReplyContinuation: true, senderNum, senderJid });
           return;
         }
       }

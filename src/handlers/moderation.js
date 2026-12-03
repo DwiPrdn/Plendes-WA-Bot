@@ -49,6 +49,11 @@ import {
   safeRmDir,
   react,
 } from "../mediaSender.js";
+import {
+  resolveSoundStickerTarget,
+  downloadSoundStickerAudio,
+  sendSoundSticker,
+} from "../soundSticker.js";
 
 export async function getGroupAdminStatus(sock, groupJid, senderJid) {
   try {
@@ -440,6 +445,14 @@ export async function handleAnnounceCommand(sock, msg, argsText, isOwner) {
   }
 
   const media = await downloadTargetMedia(sock, msg, { allowSelf: true, allowQuoted: true, prefix: "ann" });
+  let annSoundBuf = null;
+  let annSoundMeta = null;
+  if (media?.kind === "sticker") {
+    annSoundMeta = resolveSoundStickerTarget(msg, { allowSelf: true, allowQuoted: true });
+    if (annSoundMeta) {
+      annSoundBuf = await downloadSoundStickerAudio(sock, annSoundMeta).catch(() => null);
+    }
+  }
   const ctx = extractContextInfo(msg.message);
   if (!body && !media && ctx?.quotedMessage) {
     body = extractMessageText(ctx.quotedMessage).trim();
@@ -523,10 +536,20 @@ export async function handleAnnounceCommand(sock, msg, argsText, isOwner) {
       const dest = targetList[i];
       try {
         if (media) {
-          await sendMediaFile(sock, dest, media.filePath, {
-            caption: annText,
-            forceDoc: media.kind === "document",
-          });
+          if (media.kind === "sticker" && annSoundBuf && annSoundBuf.length) {
+            const sentStk = await sendSoundSticker(sock, dest, media.filePath, annSoundBuf, {
+              emoji: annSoundMeta?.emoji || "🎵",
+              seconds: annSoundMeta?.seconds || 3,
+            });
+            if (body) {
+              await sock.sendMessage(dest, { text: annText }, sentStk ? { quoted: sentStk } : {});
+            }
+          } else {
+            await sendMediaFile(sock, dest, media.filePath, {
+              caption: annText,
+              forceDoc: media.kind === "document",
+            });
+          }
         } else {
           await sock.sendMessage(dest, { text: annText });
         }
@@ -688,7 +711,10 @@ function sanitizeDirSegment(raw) {
 function getMediaKindBadge(entry) {
   if (!entry || typeof entry !== "object" || !entry.media) return "";
   const m = entry.media;
-  if (m.kind === "sticker") return m.isAnimated ? " _(stiker animasi)_" : " _(stiker)_";
+  if (m.kind === "sticker") {
+    if (m.soundAudioPath) return m.isAnimated ? " _(stiker animasi bersuara 🔊)_" : " _(stiker bersuara 🔊)_";
+    return m.isAnimated ? " _(stiker animasi)_" : " _(stiker)_";
+  }
   if (m.kind === "image") return " _(foto)_";
   if (m.kind === "video") return m.gifPlayback ? " _(gif)_" : " _(video)_";
   if (m.kind === "audio") return m.ptt ? " _(vn)_" : " _(audio)_";
@@ -710,10 +736,32 @@ async function persistModerationMedia(sock, msg, chatJid, prefix) {
 
     const ext = path.extname(downloaded.filePath) || ".bin";
     const safePrefix = String(prefix || "mod").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 28) || "mod";
-    const destName = `${safePrefix}_${Date.now()}_${Math.floor(Math.random() * 10000)}${ext}`;
+    const baseName = `${safePrefix}_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const destName = `${baseName}${ext}`;
     const destPath = path.join(chatDir, destName);
 
     fs.copyFileSync(downloaded.filePath, destPath);
+
+    let soundAudioPath = "";
+    let soundEmoji = "";
+    let soundSeconds = 0;
+    if (downloaded.kind === "sticker") {
+      const soundTarget = resolveSoundStickerTarget(msg, { allowSelf: true, allowQuoted: true });
+      if (soundTarget) {
+        try {
+          const audioBuf = await downloadSoundStickerAudio(sock, soundTarget);
+          if (audioBuf && audioBuf.length) {
+            soundAudioPath = path.join(chatDir, `${baseName}_sound.ogg`);
+            fs.writeFileSync(soundAudioPath, audioBuf);
+            soundEmoji = soundTarget.emoji || "🎵";
+            soundSeconds = soundTarget.seconds || 3;
+          }
+        } catch (err) {
+          console.warn("[Moderation] Failed downloading Sound Sticker audio:", err?.message || err);
+        }
+      }
+    }
+
     return {
       filePath: destPath,
       kind: downloaded.kind,
@@ -722,6 +770,7 @@ async function persistModerationMedia(sock, msg, chatJid, prefix) {
       ptt: Boolean(downloaded.ptt),
       gifPlayback: Boolean(downloaded.gifPlayback),
       isAnimated: Boolean(downloaded.isAnimated),
+      ...(soundAudioPath ? { soundAudioPath, soundEmoji, soundSeconds } : {}),
     };
   } finally {
     if (downloaded.jobDir) safeRmDir(downloaded.jobDir);
@@ -810,6 +859,19 @@ async function sendStoredModEntry(sock, chatJid, entryObj, { quoted = undefined,
 
   if (entryObj.media?.filePath && fs.existsSync(entryObj.media.filePath)) {
     const m = entryObj.media;
+    if (m.kind === "sticker" && m.soundAudioPath && fs.existsSync(m.soundAudioPath)) {
+      const sent = await sendSoundSticker(sock, chatJid, m.filePath, m.soundAudioPath, {
+        quoted,
+        emoji: m.soundEmoji || "🎵",
+        seconds: m.soundSeconds || 3,
+        isAnimated: typeof m.isAnimated === "boolean" ? m.isAnimated : undefined,
+      });
+      if (text) {
+        const mentionObj = Array.isArray(mentions) && mentions.length ? { mentions } : {};
+        await sock.sendMessage(chatJid, { text, ...mentionObj }, { quoted: sent || quoted });
+      }
+      return sent;
+    }
     return sendMediaFile(sock, chatJid, m.filePath, {
       quoted,
       caption: text || "",
@@ -1512,7 +1574,8 @@ export async function handleGroupParticipantsUpdate(sock, update) {
       pendingWelcomeBatches.set(groupJid, batch);
     }
     for (const p of update.participants) {
-      if (p) batch.participants.add(p);
+      const pJid = typeof p === "string" ? p : (p?.phoneNumber || p?.id || "");
+      if (pJid) batch.participants.add(pJid);
     }
     if (batch.timer) clearTimeout(batch.timer);
 

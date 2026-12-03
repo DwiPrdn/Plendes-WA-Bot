@@ -54,6 +54,64 @@ const settingsTbl = new JsonTable("settings.json", {});
 const knownChatsTbl = new JsonTable("known_chats.json", {});
 const lidMapTbl = new JsonTable("lid_map.json", {});
 
+// --- Persistent Seen/Processed Message IDs (prevents ghost replays on restart & account-switch!) ---
+const SEEN_MSG_FILE = path.join(DB_DIR, "seen_msg_ids.json");
+const SEEN_MSG_MAX = 3000;
+const seenMsgSet = new Set();
+try {
+  if (fs.existsSync(SEEN_MSG_FILE)) {
+    const parsed = JSON.parse(fs.readFileSync(SEEN_MSG_FILE, "utf8"));
+    if (Array.isArray(parsed)) {
+      for (const id of parsed.slice(-SEEN_MSG_MAX)) {
+        if (typeof id === "string" && id) seenMsgSet.add(id);
+      }
+    }
+  }
+} catch {
+  // ignore corrupted cache
+}
+
+let seenSaveTimer = null;
+let seenDirty = false;
+
+export function flushSeenMsgIds() {
+  if (seenSaveTimer) {
+    clearTimeout(seenSaveTimer);
+    seenSaveTimer = null;
+  }
+  if (!seenDirty) return;
+  seenDirty = false;
+  try {
+    const tmp = `${SEEN_MSG_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(Array.from(seenMsgSet).slice(-SEEN_MSG_MAX)), "utf8");
+    fs.renameSync(tmp, SEEN_MSG_FILE);
+  } catch {
+    // ignore disk errors
+  }
+}
+
+export function hasSeenMsgId(id) {
+  return Boolean(id && seenMsgSet.has(id));
+}
+
+export function markSeenMsgId(id) {
+  if (!id || seenMsgSet.has(id)) return;
+  seenMsgSet.add(id);
+  while (seenMsgSet.size > SEEN_MSG_MAX) {
+    const oldest = seenMsgSet.values().next().value;
+    if (oldest) seenMsgSet.delete(oldest);
+    else break;
+  }
+  seenDirty = true;
+  if (!seenSaveTimer) {
+    seenSaveTimer = setTimeout(() => {
+      seenSaveTimer = null;
+      flushSeenMsgIds();
+    }, 1500);
+    seenSaveTimer.unref();
+  }
+}
+
 // --- LID <-> Phone Number Mapping (WhatsApp 2025/2026 Multi-Device) ---
 export function recordLidMapping(lidJid, pnJid) {
   if (!lidJid || !pnJid) return;
@@ -74,6 +132,30 @@ export function resolveLidToPn(jid) {
   const key = s.split(":")[0].split("@")[0].replace(/\D+/g, "");
   const pn = lidMapTbl.data[key];
   return pn ? `${pn}@s.whatsapp.net` : "";
+}
+
+/**
+ * Resolve the most recently active DM JID (@s.whatsapp.net vs @lid) for a phone number,
+ * preventing Baileys 6.7.x from creating split PN/LID Signal sessions!
+ */
+export function resolvePreferredDmJid(phoneDigits) {
+  const clean = String(phoneDigits || "").replace(/\D+/g, "");
+  if (!clean) return "";
+  const pnJid = `${clean}@s.whatsapp.net`;
+  let bestJid = pnJid;
+  let bestTs = knownChatsTbl.data[pnJid]?.lastSeen || 0;
+
+  for (const [lidKey, mappedPn] of Object.entries(lidMapTbl.data || {})) {
+    if (mappedPn === clean) {
+      const lidJid = `${lidKey}@lid`;
+      const lidTs = knownChatsTbl.data[lidJid]?.lastSeen || 0;
+      if (lidTs > bestTs) {
+        bestTs = lidTs;
+        bestJid = lidJid;
+      }
+    }
+  }
+  return bestJid;
 }
 
 // --- Group Permissions ---
@@ -140,9 +222,14 @@ export function listBlacklist() {
 }
 
 // --- Saved Moderation Media Helpers ---
-function extractMediaPath(entry) {
-  if (!entry || typeof entry !== "object") return "";
-  return String(entry.media?.filePath || entry.filePath || "");
+function extractMediaPaths(entry) {
+  if (!entry || typeof entry !== "object") return [];
+  const paths = [];
+  const main = String(entry.media?.filePath || entry.filePath || "");
+  if (main) paths.push(main);
+  const snd = String(entry.media?.soundAudioPath || "");
+  if (snd) paths.push(snd);
+  return paths;
 }
 
 function isMediaPathStillReferenced(filePath, chatJid) {
@@ -151,13 +238,13 @@ function isMediaPathStillReferenced(filePath, chatJid) {
     if (!m || typeof m !== "object") return false;
     for (const [k, v] of Object.entries(m)) {
       if (k === "__settings__") continue;
-      if (extractMediaPath(v) === filePath) return true;
+      if (extractMediaPaths(v).includes(filePath)) return true;
     }
     return false;
   };
   if (checkMap(filtersTbl.data[chatJid])) return true;
   if (checkMap(notesTbl.data[chatJid])) return true;
-  if (extractMediaPath(welcomeTbl.data[chatJid]) === filePath) return true;
+  if (extractMediaPaths(welcomeTbl.data[chatJid]).includes(filePath)) return true;
   return false;
 }
 
@@ -181,26 +268,27 @@ export function getChatFilters(chatJid) {
 export function setChatFilter(chatJid, keyword, entry) {
   if (!filtersTbl.data[chatJid]) filtersTbl.data[chatJid] = {};
   const k = keyword.toLowerCase();
-  const prevPath = extractMediaPath(filtersTbl.data[chatJid][k]);
+  const prevPaths = extractMediaPaths(filtersTbl.data[chatJid][k]);
   filtersTbl.data[chatJid][k] = entry;
   filtersTbl.save();
-  if (prevPath && prevPath !== extractMediaPath(entry)) {
-    deleteUnusedModMedia(prevPath, chatJid);
+  const nextSet = new Set(extractMediaPaths(entry));
+  for (const p of prevPaths) {
+    if (!nextSet.has(p)) deleteUnusedModMedia(p, chatJid);
   }
 }
 export function removeChatFilter(chatJid, keyword) {
   const map = filtersTbl.data[chatJid];
   const k = keyword.toLowerCase();
   if (!map || !(k in map)) return false;
-  const prevPath = extractMediaPath(map[k]);
+  const prevPaths = extractMediaPaths(map[k]);
   delete map[k];
   filtersTbl.save();
-  if (prevPath) deleteUnusedModMedia(prevPath, chatJid);
+  for (const p of prevPaths) deleteUnusedModMedia(p, chatJid);
   return true;
 }
 export function clearAllChatFilters(chatJid) {
   const map = filtersTbl.data[chatJid] || {};
-  const oldPaths = Object.values(map).map(extractMediaPath).filter(Boolean);
+  const oldPaths = Object.values(map).flatMap(extractMediaPaths);
   delete filtersTbl.data[chatJid];
   filtersTbl.save();
   for (const p of new Set(oldPaths)) deleteUnusedModMedia(p, chatJid);
@@ -213,21 +301,22 @@ export function getChatNotes(chatJid) {
 export function setChatNote(chatJid, name, entry) {
   if (!notesTbl.data[chatJid]) notesTbl.data[chatJid] = {};
   const k = name.toLowerCase();
-  const prevPath = extractMediaPath(notesTbl.data[chatJid][k]);
+  const prevPaths = extractMediaPaths(notesTbl.data[chatJid][k]);
   notesTbl.data[chatJid][k] = entry;
   notesTbl.save();
-  if (prevPath && prevPath !== extractMediaPath(entry)) {
-    deleteUnusedModMedia(prevPath, chatJid);
+  const nextSet = new Set(extractMediaPaths(entry));
+  for (const p of prevPaths) {
+    if (!nextSet.has(p)) deleteUnusedModMedia(p, chatJid);
   }
 }
 export function removeChatNote(chatJid, name) {
   const map = notesTbl.data[chatJid];
   const k = name.toLowerCase();
   if (!map || !(k in map) || k.startsWith("__")) return false;
-  const prevPath = extractMediaPath(map[k]);
+  const prevPaths = extractMediaPaths(map[k]);
   delete map[k];
   notesTbl.save();
-  if (prevPath) deleteUnusedModMedia(prevPath, chatJid);
+  for (const p of prevPaths) deleteUnusedModMedia(p, chatJid);
   return true;
 }
 export function getNoteReplySetting(chatJid) {
@@ -266,19 +355,19 @@ export function getWelcomeConfig(groupJid) {
 }
 export function setWelcomeConfig(groupJid, patch) {
   const prev = getWelcomeConfig(groupJid);
-  const prevPath = extractMediaPath(prev);
+  const prevPaths = extractMediaPaths(prev);
   const next = { ...prev, ...patch };
   welcomeTbl.data[groupJid] = next;
   welcomeTbl.save();
-  const nextPath = extractMediaPath(next);
-  if (prevPath && prevPath !== nextPath) {
-    deleteUnusedModMedia(prevPath, groupJid);
+  const nextSet = new Set(extractMediaPaths(next));
+  for (const p of prevPaths) {
+    if (!nextSet.has(p)) deleteUnusedModMedia(p, groupJid);
   }
   return next;
 }
 export function resetWelcomeConfig(groupJid) {
   const prev = welcomeTbl.data[groupJid];
-  const prevPath = extractMediaPath(prev);
+  const prevPaths = extractMediaPaths(prev);
   const keepEnabled = prev ? Boolean(prev.enabled) : false;
   welcomeTbl.data[groupJid] = {
     enabled: keepEnabled,
@@ -287,7 +376,7 @@ export function resetWelcomeConfig(groupJid) {
     media: null,
   };
   welcomeTbl.save();
-  if (prevPath) deleteUnusedModMedia(prevPath, groupJid);
+  for (const p of prevPaths) deleteUnusedModMedia(p, groupJid);
 }
 
 // --- AI Style & History ---
@@ -390,24 +479,28 @@ export function deleteReplySession(botMsgId) {
   if (botMsgId) sessionsByMsgId.delete(botMsgId);
 }
 
-export function registerAiBotMessage(botMsgId, chatJid) {
+export function registerAiBotMessage(botMsgId, chatJid, userKey = "") {
   if (!botMsgId) return;
-  aiMsgIdMap.set(botMsgId, { chatJid, createdAt: Date.now() });
+  aiMsgIdMap.set(botMsgId, { chatJid, userKey, createdAt: Date.now() });
   if (aiMsgIdMap.size > 1500) {
     const oldestKey = aiMsgIdMap.keys().next().value;
     if (oldestKey) aiMsgIdMap.delete(oldestKey);
   }
 }
 
-export function isAiBotMessage(botMsgId) {
-  if (!botMsgId) return false;
+export function getAiBotMessageInfo(botMsgId) {
+  if (!botMsgId) return null;
   const entry = aiMsgIdMap.get(botMsgId);
-  if (!entry) return false;
+  if (!entry) return null;
   if (Date.now() - entry.createdAt > 12 * 3600 * 1000) {
     aiMsgIdMap.delete(botMsgId);
-    return false;
+    return null;
   }
-  return true;
+  return entry;
+}
+
+export function isAiBotMessage(botMsgId) {
+  return Boolean(getAiBotMessageInfo(botMsgId));
 }
 
 export function recordChatMemory(chatJid, entry) {

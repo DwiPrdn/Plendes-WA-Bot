@@ -47,35 +47,43 @@ cleanup() {
 }
 trap cleanup SIGTERM SIGINT EXIT
 
-echo "⚡ Starting Plendes WA Python Engine on http://${WORKER_HOST}:${WORKER_PORT}..."
-"$PY_BIN" "$ROOT_DIR/py_worker/server.py" &
-PY_PID=$!
+if curl -fsS --max-time 1 "http://${WORKER_HOST}:${WORKER_PORT}/health" >/dev/null 2>&1; then
+  echo "⚡ Reusing standalone Plendes WA Python Engine on http://${WORKER_HOST}:${WORKER_PORT}"
+else
+  echo "⚡ Starting Plendes WA Python Engine on http://${WORKER_HOST}:${WORKER_PORT}..."
+  "$PY_BIN" "$ROOT_DIR/py_worker/server.py" &
+  PY_PID=$!
 
-# Wait until Python worker /health responds
-READY=0
-for _ in $(seq 1 50); do
-  if ! kill -0 "$PY_PID" 2>/dev/null; then
-    echo "❌ Python worker exited unexpectedly during startup."
+  # Wait until Python worker /health responds
+  READY=0
+  for _ in $(seq 1 50); do
+    if ! kill -0 "$PY_PID" 2>/dev/null; then
+      echo "❌ Python worker exited unexpectedly during startup."
+      exit 1
+    fi
+    if curl -fsS --max-time 1 "http://${WORKER_HOST}:${WORKER_PORT}/health" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    sleep 0.4
+  done
+
+  if [[ "$READY" -ne 1 ]]; then
+    echo "❌ Python worker timed out waiting for /health."
     exit 1
   fi
-  if curl -fsS --max-time 1 "http://${WORKER_HOST}:${WORKER_PORT}/health" >/dev/null 2>&1; then
-    READY=1
-    break
-  fi
-  sleep 0.4
-done
-
-if [[ "$READY" -ne 1 ]]; then
-  echo "❌ Python worker timed out waiting for /health."
-  exit 1
 fi
 
 echo "🚀 Starting Plendes WA Node.js Baileys Bot..."
 "$NODE_BIN" "$ROOT_DIR/src/index.js" "$@" &
 NODE_PID=$!
 
-# Exit cleanly (letting systemd restart) if either child dies
-wait -n "$PY_PID" "$NODE_PID"
+# Exit cleanly (letting systemd restart) if either managed child dies
+if [[ -n "$PY_PID" ]]; then
+  wait -n "$PY_PID" "$NODE_PID"
+else
+  wait "$NODE_PID"
+fi
 EXIT_CODE=$?
 cleanup
 exit "$EXIT_CODE"

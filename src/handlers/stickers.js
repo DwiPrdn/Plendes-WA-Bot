@@ -9,7 +9,11 @@ import {
   extractSupportedUrls,
   jidToNumber,
 } from "../config.js";
-import { getRecentChatMemory } from "../store.js";
+import {
+  getRecentChatMemory,
+  setReplySession,
+  deleteReplySession,
+} from "../store.js";
 import {
   react,
   sendPresence,
@@ -19,12 +23,51 @@ import {
   safeRmDir,
   sendMediaFile,
 } from "../mediaSender.js";
+import {
+  resolveSoundStickerTarget,
+  downloadSoundStickerAudio,
+  extractSoundStickerOgg,
+  sendSoundSticker,
+  parseSoundRangeArgs,
+  formatSecMMSS,
+} from "../soundSticker.js";
 
-function parseStickerArgs(argsText) {
+const SOUND_MIX_TTL_MS = 10 * 60 * 1000;
+
+function detectMediaRole(media) {
+  if (!media) return "";
+  const k = media.kind;
+  if (k === "image" || k === "sticker" || k === "video" || k === "audio") return k;
+  const fp = String(media.filePath || "").toLowerCase();
+  const mime = String(media.mime || "").toLowerCase();
+  if (mime.startsWith("video/") || /\.(mp4|mov|mkv|webm|m4v|avi|gif)$/i.test(fp)) return "video";
+  if (mime.startsWith("image/") || /\.(jpg|jpeg|png|webp|heic)$/i.test(fp)) return "image";
+  if (mime.startsWith("audio/") || /\.(mp3|ogg|opus|m4a|wav|aac|flac)$/i.test(fp)) return "audio";
+  return "";
+}
+
+function parsePackAuthor(text, fallbackPack = BOT_NAME, fallbackAuthor = BOT_AUTHOR) {
+  let packName = fallbackPack;
+  let author = fallbackAuthor;
+  const clean = String(text || "").trim();
+  if (clean.includes("|")) {
+    const [p, a] = clean.split("|", 2);
+    if (p.trim()) packName = p.trim().slice(0, 64);
+    if (a.trim()) author = a.trim().slice(0, 64);
+  } else if (clean && !/^\d+(?:\.\d+)?$/.test(clean)) {
+    packName = clean.slice(0, 64);
+  }
+  return { packName, author };
+}
+
+function parseStickerArgs(argsText, { forceAudio = false } = {}) {
   let text = String(argsText || "").trim();
-  let startOffset = 0;
-  let packName = BOT_NAME;
-  let author = BOT_AUTHOR;
+  let wantAudio = Boolean(forceAudio);
+
+  if (!wantAudio && /^(?:audio|sound|suara)\b/i.test(text)) {
+    wantAudio = true;
+    text = text.replace(/^(?:audio|sound|suara)\b\s*/i, "").trim();
+  }
 
   // Strip URL if present
   const urls = extractSupportedUrls(text);
@@ -33,47 +76,321 @@ function parseStickerArgs(argsText) {
     text = text.replace(url, "").trim();
   }
 
-  // Extract optional leading start offset (e.g. "3" or "2.5" or "2.5s")
-  const numMatch = text.match(/^(\d+(?:\.\d+)?)s?(?:\s+(.*))?$/i);
-  if (numMatch && !text.includes("|")) {
-    startOffset = parseFloat(numMatch[1]) || 0;
-    text = (numMatch[2] || "").trim();
-  }
+  const range = parseSoundRangeArgs(text, { defaultAudioDur: 10, maxAudioDur: 20 });
+  const { packName, author } = parsePackAuthor(range.restText, BOT_NAME, BOT_AUTHOR);
 
-  // Extract optional "pack | author"
-  if (text.includes("|")) {
-    const [p, a] = text.split("|", 2);
-    if (p.trim()) packName = p.trim().slice(0, 64);
-    if (a.trim()) author = a.trim().slice(0, 64);
-  } else if (text && !/^\d+(\.\d+)?$/.test(text)) {
-    packName = text.slice(0, 64);
-  }
-
-  return { url, startOffset, packName, author };
+  return {
+    url,
+    wantAudio,
+    wantMix: range.wantMix,
+    hasRange: range.hasRange,
+    startOffset: range.startOffset,
+    endOffset: range.endOffset,
+    audioDur: range.audioDur,
+    visualStart: range.visualStart,
+    hasExplicitVisualRange: range.hasExplicitVisualRange,
+    visualDur: range.visualDur,
+    packName,
+    author,
+    hasCustomPack: Boolean(range.restText),
+  };
 }
 
-export async function handleStickerCommand(sock, msg, argsText) {
-  const jid = msg.key.remoteJid;
-  const { url, startOffset, packName, author } = parseStickerArgs(argsText);
-
-  let srcPath = "";
-  let localJobDir = "";
-  let workerDownloadDir = "";
+async function buildAndSendSoundStickerPair(
+  sock,
+  jid,
+  msg,
+  {
+    visualPath,
+    visualStart = 0,
+    visualDur = 6,
+    audioPath = "",
+    audioBufDirect = null,
+    audioStart = 0,
+    audioDur = 10,
+    audioSecondsHint = 0,
+    packName = BOT_NAME,
+    author = BOT_AUTHOR,
+    emoji = "🎵",
+  }
+) {
   let stickerRes = null;
+  let audioJobDir = "";
+  try {
+    stickerRes = await worker.stickerMake({
+      filePath: visualPath,
+      mode: "sticker",
+      packName,
+      author,
+      startOffset: visualStart,
+      maxDuration: Math.max(1, Math.min(6, Number(visualDur) || 6)),
+    });
+    if (!stickerRes.success || !stickerRes.file_path || !fs.existsSync(stickerRes.file_path)) {
+      await react(sock, msg, "❌");
+      await sock.sendMessage(
+        jid,
+        { text: `❌ ${stickerRes.error || "Gagal membuat stiker visual."}` },
+        { quoted: msg }
+      );
+      return false;
+    }
+
+    let finalAudioBuf = audioBufDirect;
+    let finalSec = audioSecondsHint || 3;
+
+    if (!finalAudioBuf && audioPath) {
+      audioJobDir = makeTempJobDir("stk_snd");
+      const outOgg = path.join(audioJobDir, "sound.ogg");
+      const oggRes = await extractSoundStickerOgg(audioPath, outOgg, {
+        startOffset: audioStart,
+        maxSec: audioDur,
+      });
+      if (!oggRes?.oggBuf?.length) {
+        await react(sock, msg, "❌");
+        await sock.sendMessage(
+          jid,
+          { text: "❌ Media sumber suara tidak memiliki trek audio yang bisa diambil." },
+          { quoted: msg }
+        );
+        return false;
+      }
+      finalAudioBuf = oggRes.oggBuf;
+      finalSec = oggRes.seconds;
+    }
+
+    await sendSoundSticker(sock, jid, stickerRes.file_path, finalAudioBuf, {
+      quoted: msg,
+      emoji,
+      seconds: finalSec,
+    });
+    await react(sock, msg, "✅");
+    return true;
+  } finally {
+    if (audioJobDir) safeRmDir(audioJobDir);
+    if (stickerRes?.job_dir) await worker.cleanup([stickerRes.job_dir]);
+  }
+}
+
+function cleanupMixSessionData(data) {
+  if (!data) return;
+  if (data.timer) clearTimeout(data.timer);
+  if (data.visualJobDir) safeRmDir(data.visualJobDir);
+  if (data.audioJobDir) safeRmDir(data.audioJobDir);
+}
+
+export async function handleSoundStickerMixReply(sock, msg, text, session, quotedId) {
+  const jid = msg.key.remoteJid;
+  const d = session?.data;
+  if (!d) return;
+
+  const trimmed = String(text || "").trim();
+  if (/^(batal|cancel|stop|0)$/i.test(trimmed)) {
+    deleteReplySession(quotedId);
+    cleanupMixSessionData(d);
+    await sock.sendMessage(jid, { text: "❌ Pembuatan stiker bersuara dibatalkan." }, { quoted: msg });
+    return;
+  }
+
+  const replyMedia = await downloadTargetMedia(sock, msg, {
+    allowSelf: true,
+    allowQuoted: false,
+    prefix: "stk_mix2",
+  });
+  const replyRole = detectMediaRole(replyMedia);
+  const replySoundMeta = replyRole === "sticker"
+    ? resolveSoundStickerTarget(msg, { allowSelf: true, allowQuoted: false })
+    : null;
+
+  const step2Range = parseSoundRangeArgs(trimmed, { defaultAudioDur: d.audioDur || 10, maxAudioDur: 20 });
+  const { packName, author } = step2Range.restText
+    ? parsePackAuthor(step2Range.restText, d.packName || BOT_NAME, d.author || BOT_AUTHOR)
+    : { packName: d.packName || BOT_NAME, author: d.author || BOT_AUTHOR };
+
+  if (d.need === "audio") {
+    if (!replyMedia || (!["audio", "video"].includes(replyRole) && !replySoundMeta)) {
+      if (replyMedia?.jobDir) safeRmDir(replyMedia.jobDir);
+      await sock.sendMessage(
+        jid,
+        {
+          text:
+            "🔊 Reply pesan bot tadi dengan *Audio / Voice Note / Video* (atau *Stiker Bersuara*) untuk suaranya!\n" +
+            "_Opsional tambah potongan detik di caption video/dokumen, mis. `0:10-0:18`, atau ketik `batal`._",
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    deleteReplySession(quotedId);
+    if (d.timer) clearTimeout(d.timer);
+    await react(sock, msg, "⏳");
+    await sendPresence(sock, jid, "composing");
+
+    try {
+      let audioBufDirect = null;
+      let audioSecondsHint = 0;
+      let audioPath = replyMedia.filePath;
+      if (replySoundMeta) {
+        audioBufDirect = await downloadSoundStickerAudio(sock, replySoundMeta);
+        audioSecondsHint = replySoundMeta.seconds || 3;
+        audioPath = "";
+      }
+
+      const audioStart = step2Range.hasRange || step2Range.startOffset > 0 ? step2Range.startOffset : (d.audioStart || 0);
+      const audioDur = step2Range.hasRange || trimmed.includes("dur") ? step2Range.audioDur : (d.audioDur || 10);
+
+      await buildAndSendSoundStickerPair(sock, jid, msg, {
+        visualPath: d.visualPath,
+        visualStart: d.visualStart || 0,
+        visualDur: d.visualDur || 6,
+        audioPath,
+        audioBufDirect,
+        audioStart,
+        audioDur,
+        audioSecondsHint,
+        packName,
+        author,
+        emoji: replySoundMeta?.emoji || "🎵",
+      });
+    } finally {
+      cleanupMixSessionData(d);
+      if (replyMedia?.jobDir) safeRmDir(replyMedia.jobDir);
+    }
+    return;
+  }
+
+  // d.need === "visual"
+  if (!replyMedia || !["image", "sticker", "video"].includes(replyRole)) {
+    if (replyMedia?.jobDir) safeRmDir(replyMedia.jobDir);
+    await sock.sendMessage(
+      jid,
+      {
+        text:
+          "🎨 Reply pesan bot tadi dengan *Foto / Stiker / Video / GIF* untuk visual stikernya!\n" +
+          "_Opsional tambah potongan detik video di caption, mis. `0:02-0:06 Pack | Author`, atau ketik `batal`._",
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  deleteReplySession(quotedId);
+  if (d.timer) clearTimeout(d.timer);
+  await react(sock, msg, "⏳");
+  await sendPresence(sock, jid, "composing");
 
   try {
-    // Case 1: Attached or replied media
-    const media = await downloadTargetMedia(sock, msg, {
-      allowSelf: true,
-      allowQuoted: true,
-      prefix: "stk_in",
-    });
+    const vStart = step2Range.hasRange || step2Range.startOffset > 0 ? step2Range.visualStart : 0;
+    const vDur = step2Range.hasRange ? step2Range.visualDur : Math.min(6, d.audioDur || 6);
 
-    if (media) {
-      srcPath = media.filePath;
-      localJobDir = media.jobDir;
-    } else if (url) {
-      // Case 2: Social media URL -> download first, then convert first media to WA sticker!
+    await buildAndSendSoundStickerPair(sock, jid, msg, {
+      visualPath: replyMedia.filePath,
+      visualStart: vStart,
+      visualDur: vDur,
+      audioPath: d.audioPath,
+      audioStart: d.audioStart || 0,
+      audioDur: d.audioDur || 10,
+      packName,
+      author,
+      emoji: "🎵",
+    });
+  } finally {
+    cleanupMixSessionData(d);
+    if (replyMedia?.jobDir) safeRmDir(replyMedia.jobDir);
+  }
+}
+
+export async function handleStickerCommand(sock, msg, argsText, { forceAudio = false, senderNum = "" } = {}) {
+  const jid = msg.key.remoteJid;
+  const parsed = parseStickerArgs(argsText, { forceAudio });
+  const {
+    url,
+    wantAudio,
+    wantMix,
+    hasRange,
+    startOffset,
+    endOffset,
+    audioDur,
+    visualStart,
+    hasExplicitVisualRange,
+    visualDur,
+    packName,
+    author,
+  } = parsed;
+
+  let selfMedia = null;
+  let quotedMedia = null;
+  let keepSelfDir = false;
+  let keepQuotedDir = false;
+  let workerDownloadDir = "";
+  let stickerRes = null;
+  let audioJobDir = "";
+
+  try {
+    if (wantAudio) {
+      // Check BOTH self-attached media and quoted media (enables 1-step reply Audio + send Video/Foto!)
+      selfMedia = await downloadTargetMedia(sock, msg, {
+        allowSelf: true,
+        allowQuoted: false,
+        prefix: "stk_self",
+      });
+      quotedMedia = await downloadTargetMedia(sock, msg, {
+        allowSelf: false,
+        allowQuoted: true,
+        prefix: "stk_quot",
+      });
+    } else {
+      selfMedia = await downloadTargetMedia(sock, msg, {
+        allowSelf: true,
+        allowQuoted: true,
+        prefix: "stk_in",
+      });
+    }
+
+    const soundTarget = resolveSoundStickerTarget(msg, { allowSelf: true, allowQuoted: true });
+    const selfRole = detectMediaRole(selfMedia);
+    const quotedRole = detectMediaRole(quotedMedia);
+
+    // =========================================================================
+    // 1-STEP SEPARATE VISUAL + AUDIO COMBO (Reply Audio/Video + Send Foto/Video!)
+    // =========================================================================
+    if (wantAudio && selfMedia && quotedMedia) {
+      let visualM = null;
+      let audioM = null;
+      if (["image", "sticker", "video"].includes(selfRole) && ["audio", "video"].includes(quotedRole)) {
+        visualM = selfMedia;
+        audioM = quotedMedia;
+      } else if (selfRole === "audio" && ["image", "sticker", "video"].includes(quotedRole)) {
+        visualM = quotedMedia;
+        audioM = selfMedia;
+      }
+
+      if (visualM && audioM) {
+        await react(sock, msg, "⏳");
+        await sendPresence(sock, jid, "composing");
+        const vStart = hasExplicitVisualRange ? visualStart : 0;
+        const vDur = hasExplicitVisualRange ? visualDur : Math.min(6, audioDur);
+        await buildAndSendSoundStickerPair(sock, jid, msg, {
+          visualPath: visualM.filePath,
+          visualStart: vStart,
+          visualDur: vDur,
+          audioPath: audioM.filePath,
+          audioStart: startOffset,
+          audioDur,
+          packName,
+          author,
+        });
+        return;
+      }
+    }
+
+    // Pick single active media (self takes priority over quoted)
+    const media = selfMedia || quotedMedia;
+    const srcRole = media === selfMedia ? selfRole : quotedRole;
+    let srcPath = media?.filePath || "";
+    let srcKind = srcRole;
+
+    if (!media && url) {
       await react(sock, msg, "⏳");
       const dl = await worker.download(url, "720");
       if (!dl.success || !dl.data?.files?.length) {
@@ -87,22 +404,148 @@ export async function handleStickerCommand(sock, msg, argsText) {
       }
       workerDownloadDir = dl.job_dir || "";
       srcPath = dl.data.files[0];
-    } else {
+      srcKind = /\.(mp4|mov|mkv|webm|m4v)$/i.test(srcPath)
+        ? "video"
+        : /\.(mp3|ogg|opus|m4a|wav)$/i.test(srcPath)
+          ? "audio"
+          : "image";
+    }
+
+    if (!srcPath) {
       await sock.sendMessage(
         jid,
         {
           text:
-            "🎨 *WhatsApp Sticker Maker*\n\n" +
-            "• Kirim/reply *foto, video, GIF, atau stiker* lalu ketik `/s`\n" +
-            "• Custom pack & author: `/s Nama Pack | Nama Author`\n" +
-            "• Potong detik awal video: `/s 3` (mulai detik ke-3, maks 6 detik)\n" +
-            "• Dari link sosmed: `/s <link TikTok/IG/Twitter/dll>`\n" +
-            "• Ubah stiker jadi gambar PNG: reply stiker lalu `/toimg`\n" +
-            "• Bikin stiker quote bubble: reply pesan lalu `/qu`",
+            "🎨 *WhatsApp Sticker & Sound Sticker Maker*\n\n" +
+            "*1. Stiker Biasa & Kang Stiker Bersuara:*\n" +
+            "• Kirim/reply *foto, video, GIF, atau stiker* lalu ketik `/s [Pack | Author]` *(kang stiker bersuara otomatis jaga audionya! 🔊)*\n" +
+            "• Potong video: `/s 0:05-0:10` atau `/s 3` (maks 6 dtk)\n\n" +
+            "*2. Video → Stiker Bersuara (pilih detik bebas!):*\n" +
+            "• `/sa` — Langsung dari video\n" +
+            "• `/sa 0:05-0:12 [Pack | Author]` — Potong *dari detik 0:05 ke 0:12* (bisa juga `5-12` atau `5 ke 12`, audio maks 20 dtk, visual maks 6 dtk)\n\n" +
+            "*3. Gabung Visual + Audio Terpisah (Foto/Stiker/Video + VN/Audio/Video lain!):*\n" +
+            "• *Cara 1 (Instan):* Reply *Audio/VN/Video suara*, lalu kirim *Foto/Video* pakai caption `/sa [0:10-0:18] [Pack | Author]`\n" +
+            "• *Cara 2 (2 Langkah):* Reply *Audio/VN* dengan `/sa [0:10-0:18]`, lalu reply pesan bot pakai *Foto/Stiker/Video*!\n" +
+            "  *(Atau mulai dari Foto/Stiker pakai `/sa`, atau Video pakai `/sa mix`, lalu reply pesan bot pakai Audio/VN/Video!)*\n" +
+            "• Opsional potong visual terpisah saat gabung 2 video: `v=0:02-0:06`",
         },
         { quoted: msg }
       );
       return;
+    }
+
+    // =========================================================================
+    // 2-STEP SEPARATE VISUAL + AUDIO MIX SESSIONS
+    // =========================================================================
+    if (wantAudio && media) {
+      // 2a. Started with Audio / VN -> save audio, wait for Visual reply!
+      if (srcKind === "audio") {
+        if (media === selfMedia) keepSelfDir = true;
+        else keepQuotedDir = true;
+
+        const rangeLabel = hasRange
+          ? ` (\`${formatSecMMSS(startOffset)}–${formatSecMMSS(endOffset)}\`, ${Math.round(audioDur)} dtk)`
+          : startOffset > 0
+            ? ` (mulai \`${formatSecMMSS(startOffset)}\`, maks ${Math.round(audioDur)} dtk)`
+            : ` (maks ${Math.round(audioDur)} dtk)`;
+
+        const promptMsg = await sock.sendMessage(
+          jid,
+          {
+            text:
+              `🔊 *Audio tersimpan!*${rangeLabel}\n\n` +
+              `Sekarang *reply pesan ini* dengan *Foto / Stiker / Video / GIF* yang mau dijadikan visual stikernya!\n` +
+              `• Opsional di caption video: \`0:02-0:06\` (potong video) atau \`Nama Pack | Author\`\n` +
+              `• Batalkan: reply \`batal\``,
+          },
+          { quoted: msg }
+        );
+        if (promptMsg?.key?.id) {
+          const dataObj = {
+            need: "visual",
+            audioPath: media.filePath,
+            audioJobDir: media.jobDir,
+            audioStart: startOffset,
+            audioDur,
+            hasRange,
+            packName,
+            author,
+            timer: null,
+          };
+          dataObj.timer = setTimeout(() => {
+            deleteReplySession(promptMsg.key.id);
+            cleanupMixSessionData(dataObj);
+          }, SOUND_MIX_TTL_MS);
+          dataObj.timer.unref?.();
+          setReplySession(promptMsg.key.id, {
+            type: "sound_sticker_mix",
+            chatJid: jid,
+            ownerNum: senderNum,
+            data: dataObj,
+          });
+        } else {
+          safeRmDir(media.jobDir);
+        }
+        return;
+      }
+
+      // 2b. Started with Photo / Static Sticker (non-sound) OR Video with `mix` flag -> save visual, wait for Audio reply!
+      const startVisualMix =
+        srcKind === "image" ||
+        (srcKind === "sticker" && (!soundTarget || wantMix)) ||
+        (srcKind === "video" && wantMix);
+
+      if (startVisualMix) {
+        if (media === selfMedia) keepSelfDir = true;
+        else keepQuotedDir = true;
+
+        const vKindLabel = srcKind === "video" ? "Video" : srcKind === "sticker" ? "Stiker" : "Foto";
+        const vTrimNote =
+          srcKind === "video" && (hasRange || hasExplicitVisualRange || startOffset > 0)
+            ? ` (visual \`${formatSecMMSS(visualStart)}–${formatSecMMSS(visualStart + visualDur)}\`)`
+            : "";
+
+        const promptMsg = await sock.sendMessage(
+          jid,
+          {
+            text:
+              `🎨 *Visual (${vKindLabel}) tersimpan!*${vTrimNote}\n\n` +
+              `Sekarang *reply pesan ini* dengan *Audio / Voice Note / Video* (atau *Stiker Bersuara*) untuk suaranya!\n` +
+              `• Opsional di caption video/dokumen: \`0:10-0:18\` (pilih detik audio) atau \`Pack | Author\`\n` +
+              `• Batalkan: reply \`batal\``,
+          },
+          { quoted: msg }
+        );
+        if (promptMsg?.key?.id) {
+          const dataObj = {
+            need: "audio",
+            visualPath: media.filePath,
+            visualKind: srcKind,
+            visualJobDir: media.jobDir,
+            visualStart: srcKind === "video" ? visualStart : 0,
+            visualDur: srcKind === "video" ? visualDur : 6,
+            audioStart: srcKind === "video" ? 0 : startOffset,
+            audioDur,
+            packName,
+            author,
+            timer: null,
+          };
+          dataObj.timer = setTimeout(() => {
+            deleteReplySession(promptMsg.key.id);
+            cleanupMixSessionData(dataObj);
+          }, SOUND_MIX_TTL_MS);
+          dataObj.timer.unref?.();
+          setReplySession(promptMsg.key.id, {
+            type: "sound_sticker_mix",
+            chatJid: jid,
+            ownerNum: senderNum,
+            data: dataObj,
+          });
+        } else {
+          safeRmDir(media.jobDir);
+        }
+        return;
+      }
     }
 
     await react(sock, msg, "⏳");
@@ -113,7 +556,8 @@ export async function handleStickerCommand(sock, msg, argsText) {
       mode: "sticker",
       packName,
       author,
-      startOffset,
+      startOffset: srcKind === "video" ? visualStart : startOffset,
+      maxDuration: srcKind === "video" ? visualDur : 6,
     });
 
     if (!stickerRes.success || !stickerRes.file_path || !fs.existsSync(stickerRes.file_path)) {
@@ -126,10 +570,96 @@ export async function handleStickerCommand(sock, msg, argsText) {
       return;
     }
 
+    // Case A: Re-packing / kanging an existing WhatsApp Sound Sticker -> preserve embedded audio!
+    if (srcKind === "sticker" && soundTarget) {
+      const origAudioBuf = await downloadSoundStickerAudio(sock, soundTarget);
+      if (origAudioBuf && origAudioBuf.length) {
+        await sendSoundSticker(sock, jid, stickerRes.file_path, origAudioBuf, {
+          quoted: msg,
+          emoji: soundTarget.emoji || "🎵",
+          seconds: soundTarget.seconds || 3,
+        });
+        await react(sock, msg, "✅");
+        return;
+      }
+    }
+
+    // Case B: Single Video -> Native WhatsApp Sound Sticker (/sa [0:05-0:12])
+    const isVideoSrc = srcKind === "video" || /\.(mp4|mov|mkv|webm|m4v|avi)$/i.test(srcPath);
+    if (wantAudio && isVideoSrc) {
+      audioJobDir = makeTempJobDir("stk_snd");
+      const outOgg = path.join(audioJobDir, "sound.ogg");
+      const oggRes = await extractSoundStickerOgg(srcPath, outOgg, {
+        startOffset,
+        maxSec: audioDur,
+      });
+      if (oggRes && oggRes.oggBuf?.length) {
+        await sendSoundSticker(sock, jid, stickerRes.file_path, oggRes.oggBuf, {
+          quoted: msg,
+          emoji: "🎵",
+          seconds: oggRes.seconds,
+        });
+        await react(sock, msg, "✅");
+        return;
+      }
+      // Silent video/GIF -> offer 2-step audio attach immediately!
+      if (media) {
+        if (media === selfMedia) keepSelfDir = true;
+        else keepQuotedDir = true;
+        const promptMsg = await sock.sendMessage(
+          jid,
+          {
+            text:
+              "🔇 Video/GIF ini nggak ada suaranya — tapi visualnya udah disimpan!\n" +
+              "👉 *Reply pesan ini* dengan *Audio / VN / Video* lain buat pasang suaranya (atau ketik `batal`).",
+          },
+          { quoted: msg }
+        );
+        if (promptMsg?.key?.id) {
+          const dataObj = {
+            need: "audio",
+            visualPath: media.filePath,
+            visualKind: "video",
+            visualJobDir: media.jobDir,
+            visualStart,
+            visualDur,
+            audioStart: 0,
+            audioDur,
+            packName,
+            author,
+            timer: null,
+          };
+          dataObj.timer = setTimeout(() => {
+            deleteReplySession(promptMsg.key.id);
+            cleanupMixSessionData(dataObj);
+          }, SOUND_MIX_TTL_MS);
+          dataObj.timer.unref?.();
+          setReplySession(promptMsg.key.id, {
+            type: "sound_sticker_mix",
+            chatJid: jid,
+            ownerNum: senderNum,
+            data: dataObj,
+          });
+          await react(sock, msg, "🔊");
+          return;
+        }
+      }
+      await sendMediaFile(sock, jid, stickerRes.file_path, { quoted: msg, asSticker: true });
+      await sock.sendMessage(
+        jid,
+        { text: "ℹ️ Video/GIF ini tidak memiliki trek suara, jadi dikirim sebagai stiker animasi biasa." },
+        { quoted: msg }
+      );
+      await react(sock, msg, "✅");
+      return;
+    }
+
     await sendMediaFile(sock, jid, stickerRes.file_path, { quoted: msg, asSticker: true });
     await react(sock, msg, "✅");
   } finally {
-    if (localJobDir) safeRmDir(localJobDir);
+    if (selfMedia?.jobDir && !keepSelfDir) safeRmDir(selfMedia.jobDir);
+    if (quotedMedia?.jobDir && !keepQuotedDir) safeRmDir(quotedMedia.jobDir);
+    if (audioJobDir) safeRmDir(audioJobDir);
     const toClean = [workerDownloadDir, stickerRes?.job_dir].filter(Boolean);
     if (toClean.length) await worker.cleanup(toClean);
   }

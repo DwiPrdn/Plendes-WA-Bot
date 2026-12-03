@@ -18,6 +18,7 @@ import logging
 import platform
 import subprocess
 import urllib.parse
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 # Ensure py_worker/ is on sys.path
@@ -1066,6 +1067,8 @@ async def handle_sticker_make(request: web.Request) -> web.Response:
     author = (body.get("author") or BOT_AUTHOR).strip()[:64]
     emoji = (body.get("emoji") or "✨").strip()
     start_offset = max(0.0, float(body.get("start_offset") or 0.0))
+    req_max_dur = float(body.get("max_duration") or 6.0)
+    max_duration = max(0.8, min(6.0, req_max_dur))
 
     if not src_path or not os.path.exists(src_path):
         return web.json_response({"success": False, "error": "File media tidak ditemukan."})
@@ -1093,32 +1096,76 @@ async def handle_sticker_make(request: web.Request) -> web.Response:
         is_video_or_gif = ext in (".mp4", ".webm", ".mov", ".mkv", ".gif", ".avi", ".m4v")
         is_tgs = ext == ".tgs"
 
-        # Also check animated WebP
+        # Native static & animated WebP handling (FFmpeg cannot decode animated WebP!)
         if ext == ".webp":
-            try:
+            def _process_webp_sticker():
+                from PIL import ImageSequence
+                raw_bytes = Path(src_path).read_bytes()
                 with Image.open(src_path) as im:
-                    if getattr(im, "is_animated", False):
-                        is_video_or_gif = True
-            except Exception:
-                pass
+                    is_anim = bool(getattr(im, "is_animated", False)) and getattr(im, "n_frames", 1) > 1
+                    w, h = im.size
+                    # Already a 512x512 WhatsApp sticker (static or animated) -> lossless direct EXIF restamp!
+                    if w == 512 and h == 512 and len(raw_bytes) <= (1000 * 1024 if is_anim else 500 * 1024):
+                        stamped = inject_whatsapp_exif(raw_bytes, exif)
+                        Path(out_webp).write_bytes(stamped)
+                        return True
+                    if is_anim:
+                        frames = []
+                        durations = []
+                        total_ms = 0
+                        for fr in ImageSequence.Iterator(im):
+                            dur = int(fr.info.get("duration", 67) or 67)
+                            if total_ms >= 6000:
+                                break
+                            rgba = fr.convert("RGBA")
+                            rgba.thumbnail((512, 512), Image.Resampling.LANCZOS)
+                            canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+                            canvas.paste(rgba, ((512 - rgba.width) // 2, (512 - rgba.height) // 2), rgba)
+                            frames.append(canvas)
+                            durations.append(max(20, dur))
+                            total_ms += max(20, dur)
+                        if not frames:
+                            return False
+                        for q in (75, 55, 38):
+                            buf = io.BytesIO()
+                            frames[0].save(
+                                buf, format="WEBP", save_all=True, append_images=frames[1:],
+                                duration=durations, loop=0, quality=q, method=4,
+                            )
+                            data_bytes = inject_whatsapp_exif(buf.getvalue(), exif)
+                            if len(data_bytes) <= 500 * 1024 or q == 38:
+                                Path(out_webp).write_bytes(data_bytes)
+                                return True
+                        return False
+                return convert_static_to_wa_webp(src_path, out_webp, exif)
 
-        if is_tgs:
+            ok = await asyncio.to_thread(_process_webp_sticker)
+        elif is_tgs:
             ok, _ = await convert_tgs_to_wa_webp(src_path, out_webp, exif)
         elif is_video_or_gif:
-            # Optional start_offset trim for videos (max 6s for crisp WA animated sticker)
+            # Frame-accurate trim when start_offset > 0 or custom max_duration < 6s (max 6s for crisp WA animated sticker)
             vid_src = src_path
-            if start_offset > 0.0:
+            if start_offset > 0.0 or max_duration < 5.95:
                 trimmed = os.path.join(job_dir, "trimmed.mp4")
+                ff_trim = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    *(["-ss", f"{start_offset:.2f}"] if start_offset > 0.0 else []),
+                    "-i", src_path,
+                    "-t", f"{max_duration:.2f}",
+                    "-an",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+                    "-pix_fmt", "yuv420p",
+                    "-avoid_negative_ts", "make_zero",
+                    trimmed,
+                ]
                 proc = await asyncio.create_subprocess_exec(
-                    "ffmpeg", "-y", "-loglevel", "error",
-                    "-ss", f"{start_offset:.2f}", "-i", src_path, "-t", "6.0",
-                    "-c", "copy", trimmed,
+                    *ff_trim,
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                 )
                 await proc.communicate()
                 if proc.returncode == 0 and os.path.exists(trimmed) and os.path.getsize(trimmed) > 1000:
                     vid_src = trimmed
-            ok = await convert_webm_to_wa_webp(vid_src, out_webp, exif, max_duration=6.0)
+            ok = await convert_webm_to_wa_webp(vid_src, out_webp, exif, max_duration=max_duration)
         else:
             ok = await asyncio.to_thread(convert_static_to_wa_webp, src_path, out_webp, exif)
 

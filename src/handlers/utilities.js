@@ -451,8 +451,9 @@ export async function handleHelpCommand(sock, msg) {
     `• \`/aigv <tanya>\` — Jawaban AI berupa Voice Note (PTT)\n` +
     `• \`/draw <prompt>\` — Generate gambar HD 1024×1024\n` +
     `• \`/setstyle <gaya|reset>\` • \`/statusai\` • \`/resetai\`\n\n` +
-    `🎨 *STIKER WHATSAPP*\n` +
-    `• \`/s\` / \`/snatch\` — Foto/Video/GIF/Link → Stiker WA (opsional \`/s Pack|Author\`)\n` +
+    `🎨 *STIKER WHATSAPP & BERSUARA*\n` +
+    `• \`/s\` / \`/snatch\` — Foto/Video/GIF/Stiker/Link → Stiker WA *(kang stiker bersuara otomatis jaga audionya! 🔊)*\n` +
+    `• \`/sa [0:05-0:12] [Pack|Author]\` (atau \`/s audio\`) — *Video → Stiker Bersuara* 🔊 (bisa pilih detik ke detik & gabung *Video/Foto/Stiker + Audio/VN terpisah*!)\n` +
     `• \`/qu [jumlah|teks]\` — Quotly 2× HD bubble → Stiker WA\n` +
     `• \`/toimg\` — Stiker WA → Gambar PNG\n\n` +
     `🧰 *UTILITIES*\n` +
@@ -461,12 +462,16 @@ export async function handleHelpCommand(sock, msg) {
     `• \`/praytime <kota|off>\` — Jadwal Sholat & Auto-Adzan\n` +
     `• \`/stats\` • \`/ping\` • \`/info\`\n\n` +
     `🛡️ *GRUP & MODERASI*\n` +
-    `• \`/filter\` \`/filters\` \`/stop\` \`/stopall\` (dukung stiker/foto/video/GIF/VN/dokumen, frasa \`"..."\`, multi \`(a, b)\`, \`exact:\`/\`prefix:\`/\`contains:\`)\n` +
-    `• \`/save\` \`/get\` \`/notes\` \`/clear\` \`/notereply\` (dukung media, panggil pakai \`#nama\`)\n` +
-    `• \`/welcome [on|off|noformat]\` \`/setwelcome\` \`/resetwelcome\` (dukung media & placeholder)\n` +
+    `• \`/filter\` \`/filters\` \`/stop\` \`/stopall\` (dukung stiker/stiker bersuara 🔊/foto/video/GIF/VN/dokumen, frasa \`"..."\`, multi \`(a, b)\`, \`exact:\`/\`prefix:\`/\`contains:\`)\n` +
+    `• \`/save\` \`/get\` \`/notes\` \`/clear\` \`/notereply\` (dukung media + stiker bersuara 🔊, panggil pakai \`#nama\`)\n` +
+    `• \`/welcome [on|off|noformat]\` \`/setwelcome\` \`/resetwelcome\` (dukung media + stiker bersuara 🔊 & placeholder)\n` +
     `• \`/moddelay [detik]\` — Atur jeda anti-spam filter & #note\n` +
     `• \`/kick\` \`/ban\` \`/hidetag\` \`/tagall\`\n` +
-    `• Owner: \`/ann\` \`/groups\` \`/perm\` \`/permlist\` \`/bl\` \`/unbl\` \`/bllist\``;
+    `• Owner: \`/ann\` \`/groups\` \`/perm\` \`/permlist\` \`/bl\` \`/unbl\` \`/bllist\`\n\n` +
+    `👑 *USERBOT WA HD (PRIVATE 24/7)*\n` +
+    `• \`/ubot\` — Berlangganan Userbot WA HD 1:1 (4K) untuk nomor pribadimu!\n` +
+    `• \`/mybot\` — Cek status & sisa masa aktif Userbot kamu\n` +
+    `• \`/pair\` — Minta kode pairing 8 digit baru jika terputus`;
 
   await sock.sendMessage(jid, { text }, { quoted: msg });
 }

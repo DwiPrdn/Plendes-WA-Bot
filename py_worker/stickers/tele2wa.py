@@ -583,7 +583,7 @@ async def convert_webm_to_wa_webp(
                 "-pix_fmt", "bgra",
                 "-loop", "0",
                 "-preset", "default",
-                "-compression_level", "6",
+                "-compression_level", "3",
                 "-quality", str(quality),
                 "-an",
                 "-f", "webp",
@@ -724,23 +724,22 @@ async def convert_webm_to_wa_webp(
         return sz
 
     async def _search_tier(fps: int, q_hi: int, q_lo: int, inner_size: int = WA_SIZE) -> bool:
-        """Full binary search inside tier to pack 460-494 KB at maximum sharpness."""
-        d_hi = await _encode_bgra(fps, q_hi, inner_size)
-        sz_hi = _record(d_hi, (fps, q_hi, inner_size))
-        if not sz_hi:
-            return False
-        if sz_hi <= size_budget:
-            return True
-
+        """Fast bottom-up binary search: test q_lo first to skip oversized tiers in 1 pass, then maximize Q."""
         d_lo = await _encode_bgra(fps, q_lo, inner_size)
         sz_lo = _record(d_lo, (fps, q_lo, inner_size))
         if not sz_lo or sz_lo > size_budget:
             return False
 
-        # Full 4-step binary refinement between q_lo (fits) and q_hi (over)
+        # If q_lo leaves plenty of room, probe q_hi directly; otherwise narrow upper bound
+        d_hi = await _encode_bgra(fps, q_hi, inner_size)
+        sz_hi = _record(d_hi, (fps, q_hi, inner_size))
+        if sz_hi and sz_hi <= size_budget:
+            return True
+
+        # 3-step binary refinement between q_lo (fits) and q_hi (over)
         lo, hi = q_lo, q_hi - 1
-        for _ in range(4):
-            if hi - lo < 2:
+        for _ in range(3):
+            if hi - lo < 3:
                 break
             mid = (lo + hi + 1) // 2
             d_mid = await _encode_bgra(fps, mid, inner_size)
@@ -752,29 +751,29 @@ async def convert_webm_to_wa_webp(
         return best_fit is not None
 
     def _cap(target: int) -> int:
-        return max(5, min(target, int(round(src_fps))))
+        return max(8, min(target, int(round(src_fps))))
 
     tiers = []
-    seen_fps = set()
-    # Strict sharpness-first quality floors at FULL 512x512!
-    # High FPS is ONLY chosen when quality stays genuinely crisp (never blocky Q36 at higher FPS).
-    for tfps, q_hi, q_lo in [
-        (20, 96, 82),
-        (15, 96, 78),
-        (12, 95, 72),
-        (10, 94, 66),
-        (8, 92, 58),
-        (6, 90, 48),
-        (5, 86, 42),
+    seen_tier = set()
+    # Smooth-motion-first tiers strictly <= 495 KB (100% WA Android/iOS/Favorites safe):
+    # Keeps buttery 18-24 FPS motion using realistic WebP quality floors + gentle inner canvas
+    # scaling (448/384 inside 512x512) BEFORE ever dropping to choppy <15 FPS!
+    for tfps, q_hi, q_lo, inner_sz in [
+        (24, 92, 54, WA_SIZE),
+        (20, 90, 46, WA_SIZE),
+        (20, 84, 42, 448),
+        (18, 80, 38, 384),
+        (15, 84, 44, WA_SIZE),
+        (15, 78, 36, 384),
+        (15, 72, 30, 320),
+        (12, 74, 34, 320),
+        (10, 68, 28, 288),
     ]:
         eff = _cap(tfps)
-        if eff not in seen_fps:
-            seen_fps.add(eff)
-            tiers.append((eff, q_hi, q_lo, WA_SIZE))
-
-    # Last-resort gentle downscale ONLY if even 5fps Q42 @ 512x512 exceeds 495 KB
-    tiers.append((_cap(8), 84, 58, 448))
-    tiers.append((_cap(6), 80, 46, 384))
+        key = (eff, inner_sz)
+        if key not in seen_tier:
+            seen_tier.add(key)
+            tiers.append((eff, q_hi, q_lo, inner_sz))
 
     for fps, q_hi, q_lo, inner_sz in tiers:
         if await _search_tier(fps, q_hi, q_lo, inner_sz):
@@ -909,11 +908,11 @@ def _convert_tgs_sync(
 
         seen = set()
         for tfps, q_hi, q_lo in [
-            (24, 92, 74),
-            (16, 88, 62),
-            (12, 82, 52),
-            (10, 76, 44),
-            (8, 68, 32),
+            (24, 92, 54),
+            (20, 88, 46),
+            (16, 84, 40),
+            (12, 78, 34),
+            (10, 72, 28),
         ]:
             eff = _cap(tfps)
             if eff in seen:

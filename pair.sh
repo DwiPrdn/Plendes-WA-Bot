@@ -12,10 +12,13 @@ ENV_FILE="$ROOT_DIR/.env"
 cd "$ROOT_DIR"
 
 FRESH=0
+USE_QR=0
 POSITIONAL=()
 for arg in "$@"; do
   if [[ "$arg" == "--fresh" ]]; then
     FRESH=1
+  elif [[ "$arg" == "--qr" ]]; then
+    USE_QR=1
   else
     POSITIONAL+=("$arg")
   fi
@@ -92,5 +95,10 @@ mkdir -p "$ROOT_DIR/auth_info"
 chmod 700 "$ROOT_DIR/auth_info"
 
 echo ""
-echo "⏳ Menghubungkan ke server WhatsApp untuk meminta Kode Pairing 8 digit..."
-exec "$NODE_BIN" "$ROOT_DIR/src/index.js" --pair "$BOT_PHONE" --pair-only
+if [[ "$USE_QR" -eq 1 ]]; then
+  echo "⏳ Menghubungkan ke server WhatsApp untuk menampilkan QR Code..."
+  exec "$NODE_BIN" "$ROOT_DIR/src/index.js" --qr --pair-only
+else
+  echo "⏳ Menghubungkan ke server WhatsApp untuk meminta Kode Pairing 8 digit..."
+  exec "$NODE_BIN" "$ROOT_DIR/src/index.js" --pair "$BOT_PHONE" --pair-only
+fi

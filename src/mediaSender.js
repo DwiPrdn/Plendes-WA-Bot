@@ -100,6 +100,44 @@ export function getMediaDescriptor(rawMsg) {
   return null;
 }
 
+export async function downloadMediaWithRetry(sock, targetWAMsg, { attempts = 3 } = {}) {
+  let msgObj = targetWAMsg;
+  let lastErr = null;
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      const buf = await downloadMediaMessage(
+        msgObj,
+        "buffer",
+        {},
+        {
+          logger: sock.logger,
+          reuploadRequest: sock.updateMediaMessage,
+        }
+      );
+      if (buf && buf.length) return buf;
+      lastErr = new Error("Empty media buffer");
+    } catch (err) {
+      lastErr = err;
+      const status = err?.response?.status || err?.output?.statusCode || 0;
+      const msgStr = String(err?.message || "");
+      const retryable =
+        [404, 408, 410, 429, 500, 502, 503, 504].includes(status) ||
+        /\b(500|502|503|504|timeout|ETIMEDOUT|ECONNRESET|EAI_AGAIN|socket)\b/i.test(msgStr);
+      if (!retryable || i >= attempts) break;
+      await new Promise((r) => setTimeout(r, i * 1600));
+      // Refresh media URL from WhatsApp servers on final retry
+      if (i === attempts - 1 && typeof sock.updateMediaMessage === "function") {
+        try {
+          msgObj = await sock.updateMediaMessage(msgObj);
+        } catch {
+          // keep previous msgObj
+        }
+      }
+    }
+  }
+  throw lastErr || new Error("Gagal mengunduh media WhatsApp");
+}
+
 /**
  * Download media either from the current message itself or from the message it replies to.
  * Returns { filePath, jobDir, kind, mime, isQuoted } or null if no media found.
@@ -135,15 +173,7 @@ export async function downloadTargetMedia(sock, msg, { allowSelf = true, allowQu
 
   if (!targetWAMsg || !desc) return null;
 
-  const buffer = await downloadMediaMessage(
-    targetWAMsg,
-    "buffer",
-    {},
-    {
-      logger: sock.logger,
-      reuploadRequest: sock.updateMediaMessage,
-    }
-  );
+  const buffer = await downloadMediaWithRetry(sock, targetWAMsg, { attempts: 3 });
   if (!buffer || !buffer.length) return null;
 
   const jobDir = makeTempJobDir(prefix);
