@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NODE_BIN="${NODE_BIN:-$(command -v node 2>/dev/null || ls -d "$HOME/.nvm/versions/node/"*/bin/node 2>/dev/null | sort -V | tail -n 1 || true)}"
-PY_BIN="${PY_BIN:-$(command -v radp-worker 2>/dev/null || command -v python3 2>/dev/null || true)}"
+PY_BIN="${PY_BIN:-$( ([ -x "$ROOT_DIR/.venv/bin/python" ] && echo "$ROOT_DIR/.venv/bin/python") || ([ -x "$ROOT_DIR/venv/bin/python" ] && echo "$ROOT_DIR/venv/bin/python") || command -v radp-worker 2>/dev/null || command -v python3 2>/dev/null || true)}"
 if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
   echo "❌ Node.js tidak ditemukan! Install Node.js v20+ atau set NODE_BIN."
   exit 1

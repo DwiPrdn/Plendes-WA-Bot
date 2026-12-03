@@ -27,27 +27,34 @@ A standalone, all-in-one WhatsApp Multi-Device bot powered by **Node.js (Baileys
 
 ## Quick Start
 
-### 1. Install Dependencies
+### 1. Automated Setup & Validation (Recommended)
 ```bash
-cp .env.example .env && chmod 600 .env
-# Edit .env and fill in GEMINI_KEYS, GROQ_KEY, WORKER_SECRET, etc.
-npm install
-pip install -r requirements.txt   # aiohttp, yt-dlp, Pillow, psutil, edge-tts, shazamio, python-dotenv, uvloop
+git clone https://github.com/DwiPrdn/Plendes-WA-Bot.git ~/plendes-wa
+cd ~/plendes-wa
+chmod +x install.sh
+./install.sh          # installs FFmpeg, Aria2, WebP, Node v24 (NVM), npm & Python venv dependencies
+# Read-only health check / installation validator:
+./install.sh --check
 ```
 
-### 2. Pair Your WhatsApp Number (8-Digit Pairing Code)
+Manual install (if preferred):
+```bash
+cp .env.example .env && chmod 600 .env
+# Edit .env and fill in WA_PHONE_NUMBER, OWNER_NUMBERS, GEMINI_KEYS, GROQ_KEY, WORKER_SECRET, etc.
+npm install
+python3 -m venv .venv && ./.venv/bin/pip install -r requirements.txt
+```
+
+### 2. Pair Your WhatsApp Number (8-Digit Code or QR)
 Run once in your terminal to link your WhatsApp bot number:
 ```bash
 ./pair.sh 628BOT_NUMBER 628OWNER_NUMBER
+# Or pair via QR Code:
+./pair.sh --qr
 ```
 - **Arg 1**: WhatsApp number used for the **bot** (international format without `+`).
 - **Arg 2 (optional)**: Your personal **owner** WhatsApp number.
 - On the bot phone: **WhatsApp → Menu (⋮) → Linked Devices → Link a Device → Link with phone number instead** → enter the 8-digit code shown in your terminal.
-
-Alternatively, pair via QR Code:
-```bash
-node src/index.js --qr --pair-only
-```
 
 ### 3. Run 24/7 with `systemd`
 Use the multi-instance safe service installer (auto-detects existing `plendes-wa.service` name & `WORKER_PORT` conflicts on shared VPS):
@@ -58,10 +65,12 @@ Use the multi-instance safe service installer (auto-detects existing `plendes-wa
 # Or explicit custom name:
 ./setup-service.sh --name plendes-wa-2 -y
 ```
+*(If using the WA Userbot Rental feature `/sewa`, also enable systemd user linger: `sudo loginctl enable-linger "$USER"`.)*
 
-View live logs:
+Validate & view live logs:
 ```bash
-journalctl -u plendes-wa.service -f
+./install.sh --check
+sudo journalctl -u plendes-wa.service -f
 ```
 
 ---

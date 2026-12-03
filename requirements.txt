@@ -1,0 +1,13 @@
+aiohttp>=3.10
+beautifulsoup4>=4.12
+cryptography>=42.0
+edge-tts>=7.0
+orjson>=3.10
+pillow>=10.0
+psutil>=5.9
+python-dotenv>=1.0
+shazamio>=0.8
+Telethon>=1.36
+uvloop>=0.20
+yt-dlp>=2024.10
+yt-dlp-ejs>=0.5
